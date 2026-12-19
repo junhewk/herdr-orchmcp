@@ -37,7 +37,7 @@ DEFAULTS: dict = {
         "hermes": {"command": ["hermes", "chat"], "args": ["--source", "tool"]},
         "agy": {"args": ["--mode", "accept-edits"]},
     },
-    # Per role: agent, model, effort (empty: the worker's), read_only, share_conversation, result_chars (cap on
+    # Per role: agent, machine, model, effort (empty: the worker's), read_only, share_conversation, result_chars (cap on
     # what `wait` returns), instructions. Add your own the same way. The reviewer does not see the requester's conversation, so that it judges the work and not the story.
     "roles": {
         "worker": {},
@@ -56,6 +56,9 @@ Your final message is the review:
 - What you checked and how, and what you could not check.
 - Last line: `VERDICT: approve` or `VERDICT: changes needed`."""},
     },
+    # Other machines, by name: ssh (default: the name), session (herdr's), command (how to start orchmcp there),
+    # enabled. Those saved in herdr (`herdr machine add`) are known without an entry here.
+    "machines": {},
     "context": {
         # Hand workers a digest of the requester's recent conversation.
         "share_conversation": True,
@@ -90,7 +93,7 @@ def load_config(path: str | Path | None = None) -> dict:
             if not isinstance(values, dict) or section not in cfg:
                 continue
             for key, v in values.items():
-                if section in ("agents", "roles") and isinstance(v, dict):
+                if section in ("agents", "roles", "machines") and isinstance(v, dict):
                     cfg[section].setdefault(key, {}).update(v)
                 else:
                     cfg[section][key] = v

@@ -16,13 +16,17 @@ from pathlib import Path
 from . import plugin, workers
 from .compat import tomllib
 from .config import CONFIG_PATH, load_config
+from .herdr import Herdr
+from .machines import known
 
 LAUNCHER = Path(__file__).resolve().parents[1] / "bin" / "orchmcp"
 DSH_PLUGIN = "dsh plugin --profile dsh-tui add github:junhewk/dsh-orchmcp"
 
 # Codex hides the environment from MCP servers and limits each call, so both are spelled out:
-# how to reach herdr, where to open panes, which pane to wake, and that `wait` may take 30 minutes.
-CODEX_VARS = ["HERDR_PANE_ID", "HERDR_WORKSPACE_ID", "HERDR_SOCKET_PATH"]
+# how to reach herdr, where to open panes, which pane to wake, SSH keys for other
+# machines, and that `wait` may take 30 minutes.
+CODEX_VARS = ["HERDR_PANE_ID", "HERDR_WORKSPACE_ID", "HERDR_SOCKET_PATH", "SSH_AUTH_SOCK"]
+OLD_CODEX_VARS = CODEX_VARS[:3]  # what we wrote before other machines came in
 CODEX_TIMEOUT_S = 1860
 
 
@@ -44,6 +48,9 @@ def main() -> int:
         say(f'{default} is not on your PATH; set another default in {CONFIG_PATH}: [worker] agent = "{(found or ["codex"])[0]}"')
     if "dsh" in found and not plugin.installed() and not plugin.find("auto"):
         say(f"for dsh-tui workers, to answer their questions without typing: {DSH_PLUGIN}")
+    others = known(cfg, Herdr())
+    if others:
+        say(f"other machines it can use: {', '.join(others)}; check them with: {link} machines")
     if str(link.parent) not in os.environ.get("PATH", "").split(os.pathsep):
         say(f"{link.parent} is not on your PATH; that is fine for the agents, but type {link} to run orchmcp yourself")
     say("done. Start Claude Code or Codex in a herdr pane to use it")
@@ -96,21 +103,29 @@ def register_codex(link: Path) -> str:
         server = (tomllib.loads(text).get("mcp_servers") or {}).get("orchmcp")
         if server is not None:
             missing = [v for v in CODEX_VARS if v not in (server.get("env_vars") or [])]
+            line = "env_vars = " + json.dumps(OLD_CODEX_VARS) + "\n"
+            if missing == ["SSH_AUTH_SOCK"] and text.count(line) == 1:
+                _write(path, text.replace(line, "env_vars = " + json.dumps(CODEX_VARS) + "\n"))
+                return f"Codex: registered already; added SSH_AUTH_SOCK to its env_vars in {path}"
             if missing:
                 return f"Codex: already registered, but its env_vars in {path} lack {', '.join(missing)}"
             return "Codex: already registered"
         new = text.rstrip("\n") + ("\n\n" if text.strip() else "") + codex_section(link)
-        tomllib.loads(new)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f"{path.name}.orchmcp-{os.getpid()}")
-        tmp.touch(mode=0o600)
-        tmp.write_text(new)
-        if path.exists():
-            shutil.copymode(path, tmp)
-        os.replace(tmp, path)
+        _write(path, new)
     except (OSError, ValueError, AttributeError) as e:
         return f"Codex: could not edit {path}: {e}. Add this to it:\n{codex_section(link)}"
     return f"Codex: registered in {path}"
+
+
+def _write(path: Path, text: str) -> None:
+    tomllib.loads(text)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.orchmcp-{os.getpid()}")
+    tmp.touch(mode=0o600)
+    tmp.write_text(text)
+    if path.exists():
+        shutil.copymode(path, tmp)
+    os.replace(tmp, path)
 
 
 def codex_section(link: Path) -> str:

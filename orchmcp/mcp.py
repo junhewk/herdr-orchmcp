@@ -22,7 +22,8 @@ they save your context; all but local models use the user's own plan or API key 
 them for self-contained tasks that can run while you do something else, or in parallel with each
 other. Loop: delegate (several in one turn run in parallel) -> wait -> read the reports -> reply for
 revisions or answers -> close when done. For bigger work: a planner first, workers for its steps, then
-a reviewer with `after` set to the workers. If you end your turn while workers run, orchmcp prompts
+a reviewer with `after` set to the workers. With `machine`, the same works on the user's other
+machines, on their copies of the files. If you end your turn while workers run, orchmcp prompts
 you when results are ready."""
 
 TOOLS = [
@@ -53,6 +54,7 @@ TOOLS = [
                 "role": {"type": "string", "description": "worker (default): does the task. planner: changes nothing, returns steps ready to delegate. reviewer: changes nothing, returns findings and a verdict."},
                 "model": {"type": "string", "description": "Model, in the agent's own naming. Default: the agent's own setting. Not for dsh."},
                 "effort": {"type": "string", "description": "Reasoning effort, e.g. high or max, for agents that have it."},
+                "machine": {"type": "string", "description": "Run it on another of the user's machines, with the agents and files there. The worker changes that machine's copy of the project; nothing is copied back or forth except the brief (with `diff`: your changes here) and the report. cwd: a folder there; default: the same folder under its home."},
             },
             "required": ["task"],
         },
@@ -138,6 +140,12 @@ def tools(m: Manager) -> list[dict]:
     p = out[0]["inputSchema"]["properties"]
     p["agent"]["description"] += (f" Installed here: {', '.join(workers.available(m.cfg)) or 'none found'}; default"
                                   f" {m.cfg['worker']['agent']}. Other agents herdr can start (agy, cursor, copilot, ...) work too.")
+    others, seen = m.machines(), m.seen_machines()
+    if others:
+        p["machine"]["description"] += " Known: " + "; ".join(
+            n + (f" ({', '.join(seen[n]['agents'])})" if seen.get(n, {}).get("agents") else "") for n in others) + ". Default: this machine."
+    else:
+        del p["machine"]
     own = [r for r in m.cfg["roles"] if r not in ("worker", "planner", "reviewer")]
     if own:
         p["role"]["description"] += f" Also: {', '.join(own)}."
@@ -150,6 +158,8 @@ def tools(m: Manager) -> list[dict]:
 def fmt_job(v: dict) -> str:
     head = f"{v['id']} {v['status']}"
     meta = [" ".join(x for x in (v.get("agent"), v.get("role")) if x)] if v.get("agent") else []
+    if v.get("machine"):
+        meta.append(f"on {v['machine']}")
     if v.get("name"):
         meta.append(v["name"])
     if "turn" in v:
@@ -176,7 +186,7 @@ def fmt_job(v: dict) -> str:
                 lines.append(f"  {k}. {o.get('label', '')}{d}")
         lines.append("Answer with reply (an option label or number, or free text).")
     if v.get("screen"):
-        lines += [f"The user has to answer this prompt in pane {v.get('pane')}:", v["screen"]]
+        lines += [f"The user has to answer this prompt in pane {v.get('pane')}{' on ' + v['machine'] if v.get('machine') else ''}:", v["screen"]]
     if "final" in v:
         lines += ["--- final message ---", v["final"]]
     if "recorded_answer" in v:
@@ -188,7 +198,7 @@ def call_tool(m: Manager, name: str, a: dict) -> str:
     if name == "delegate":
         v = m.delegate(a.get("task", ""), a.get("context", ""), a.get("files"), a.get("after"), a.get("cwd"),
                        bool(a.get("isolate")), a.get("diff"), a.get("share_conversation"), a.get("name"),
-                       a.get("agent"), a.get("role"), a.get("model"), a.get("effort"))
+                       a.get("agent"), a.get("role"), a.get("model"), a.get("effort"), a.get("machine"))
         return fmt_job(v) + "\nCollect with wait."
     if name == "wait":
         t = min(float(a.get("timeout_s") or 240), 1800)
@@ -197,7 +207,7 @@ def call_tool(m: Manager, name: str, a: dict) -> str:
             return "No open jobs."
         out = [fmt_job(v) for v in r["ready"]]
         if r["pending"]:
-            out.append("still open: " + ", ".join(f"{v['id']} {v['status']}" for v in r["pending"]))
+            out.append("still open: " + ", ".join(f"{v['id']} {v['status']}" + (f" ({v['error']})" if v.get("error") else "") for v in r["pending"]))
         elif not r["ready"]:
             out.append("nothing new")
         return "\n\n".join(out)
@@ -218,7 +228,7 @@ def call_tool(m: Manager, name: str, a: dict) -> str:
         return fmt_job(m.cancel(a["handle"]))
     if name == "close":
         r = m.close(a.get("handles"))
-        return "closed: " + (", ".join(r["closed"]) or "nothing")
+        return "\n".join(["closed: " + (", ".join(r["closed"]) or "nothing"), *(f"closed here, and there as soon as it can be reached: {x}" for x in r["later"])])
     raise JobError(f"unknown tool {name}")
 
 

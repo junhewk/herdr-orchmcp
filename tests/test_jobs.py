@@ -38,6 +38,9 @@ class FakeHerdr:
     def agents(self):
         return dict(self.agent_state)
 
+    def machines(self):
+        return getattr(self, "saved", [])
+
     def pane(self, p):
         return self.panes.get(p)
 
@@ -667,11 +670,21 @@ class Setup(unittest.TestCase):
         self.assertEqual(cfg["projects"], {"/p": {"trust_level": "trusted"}})
         self.assertEqual(cfg["mcp_servers"]["orchmcp"], {
             "command": str(self.link), "args": ["mcp"], "tool_timeout_sec": 1860,
-            "env_vars": ["HERDR_PANE_ID", "HERDR_WORKSPACE_ID", "HERDR_SOCKET_PATH"]})
+            "env_vars": ["HERDR_PANE_ID", "HERDR_WORKSPACE_ID", "HERDR_SOCKET_PATH", "SSH_AUTH_SOCK"]})
         self.assertEqual(self.codex.stat().st_mode & 0o777, 0o600)
         before = self.codex.read_text()
         code, out = self.run_setup()
         self.assertEqual((code, out.count("already registered"), self.codex.read_text()), (0, 2, before))
+
+    def test_an_older_codex_entry_gets_the_ssh_variable(self):
+        self.tool("codex")
+        self.codex.parent.mkdir()
+        old = setup.codex_section(self.link).replace(', "SSH_AUTH_SOCK"', "")
+        self.codex.write_text('model = "x"\n\n' + old)
+        self.assertIn("added SSH_AUTH_SOCK", self.run_setup()[1])
+        self.assertEqual(self.codex.read_text(), 'model = "x"\n\n' + setup.codex_section(self.link))
+        self.codex.write_text(old.replace('env_vars = [', 'env_vars = ["MINE", '))  # edited by hand: only say it
+        self.assertIn("lack SSH_AUTH_SOCK", self.run_setup()[1])
 
     def test_missing_agents_are_skipped(self):
         code, out = self.run_setup()

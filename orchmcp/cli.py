@@ -32,7 +32,7 @@ def render(sessions: list[dict]) -> str:
     lines = []
     for s in sessions:
         par = s["parent"]
-        lines.append(f"{par.get('agent', 'agent')} {par.get('pane') or ''} {par.get('cwd', '')}  [{s['key'][:8]}]")
+        lines.append(f"{par.get('agent', 'agent')} {par.get('pane') or ''} {par.get('cwd', '')}{' on ' + par['machine'] if par.get('machine') else ''}  [{s['key'][:8]}]")
         for j in sorted(s["jobs"], key=lambda j: int(j["id"][1:])):
             res = j.get("result") or {}
             age = ""
@@ -50,10 +50,25 @@ def render(sessions: list[dict]) -> str:
                 extra = j["error"].splitlines()[0][:70]
             mark = "" if j.get("delivered") or j["status"] not in ("done", "failed", "question", "blocked") else " *"
             lines.append(f"  {j['id']:<4} {j['status'] + mark:<11} {j.get('pane') or '-':<9} {age:>6}  "
-                         f"{' '.join(x for x in (j.get('agent', 'dsh'), j.get('role')) if x and x != 'worker'):<16} {j['task'].splitlines()[0][:50]:<50}  {extra}")
+                         f"{' '.join(x for x in (j.get('agent', 'dsh'), j.get('role')) if x and x != 'worker') + ('@' + j['machine'] if j.get('machine') else ''):<16} {j['task'].splitlines()[0][:50]:<50}  {extra}")
         lines.append("")
     lines.append("* = not yet collected by the requester")
     return "\n".join(lines)
+
+
+def show_machines() -> int:
+    from .config import load_config
+    from .herdr import Herdr
+    from .machines import known, survey
+    machines = known(load_config(), Herdr())
+    if not machines:
+        print("No other machines. Add one with: herdr machine add <ssh name>")
+        return 0
+    found = survey(machines, STATE_DIR)
+    for name, r in found.items():
+        print(f"{name}: " + (f"PROBLEM: {r['problem']}" if "problem" in r else
+                             f"ready; orchmcp {r['version']}; agents: {', '.join(r['agents']) or 'none found'}; default: {r['default']}"))
+    return 1 if any("problem" in r for r in found.values()) else 0
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -62,6 +77,8 @@ def main(argv: list[str] | None = None) -> None:
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("mcp", help="run the MCP server on stdio (what Claude Code / Codex start)")
     sub.add_parser("setup", help="link orchmcp into ~/.local/bin and register it with Claude Code and Codex")
+    sub.add_parser("machines", help="check the other machines it can use")
+    sub.add_parser("host", help="serve a requester on another machine (what its orchmcp starts here over SSH)")
     st = sub.add_parser("status", help="jobs of every requester session")
     st.add_argument("--all", action="store_true", help="include sessions whose jobs are all closed")
     st.add_argument("--json", action="store_true")
@@ -75,6 +92,11 @@ def main(argv: list[str] | None = None) -> None:
     elif args.cmd == "setup":
         from .setup import main as setup
         sys.exit(setup())
+    elif args.cmd == "host":
+        from .host import main as host
+        host()
+    elif args.cmd == "machines":
+        sys.exit(show_machines())
     elif args.cmd == "status":
         s = load_sessions(args.all)
         print(json.dumps(s, indent=1) if args.json else render(s))

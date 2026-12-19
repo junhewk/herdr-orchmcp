@@ -480,12 +480,13 @@ def make(h: Herdr, name: str, spec: dict, clock=time.time) -> Worker | None:
 
 def available(cfg: dict) -> list[str]:
     """Agents whose command is on PATH, for the tool description."""
-    out = []
-    for name, spec in cfg["agents"].items():
-        cmd = cfg["worker"]["command"] if name == "dsh" else spec.get("command") or [spec.get("kind") or name]
-        if cmd and shutil.which(os.path.expanduser(cmd[0])):
-            out.append(name)
-    return out
+    return [name for name in cfg["agents"] if installed(cfg, name)]
+
+
+def installed(cfg: dict, name: str) -> bool:
+    spec = cfg["agents"][name]
+    cmd = cfg["worker"]["command"] if name == "dsh" else spec.get("command") or [spec.get("kind") or name]
+    return bool(cmd and shutil.which(os.path.expanduser(cmd[0])))
 
 
 def marker(job: dict) -> str:

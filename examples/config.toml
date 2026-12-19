@@ -19,6 +19,12 @@ start_timeout_s = 90      # fail a job whose session hasn't appeared by then
 # [roles.reviewer]        # worker, planner, reviewer, or a role of your own
 # agent = "codex"         # also: model, effort, read_only, share_conversation, instructions
 
+# [roles.tester]          # a role can have a home: its jobs go to that machine unless the call says machine = "here"
+# machine = "workbox"
+
+# [machines.workbox]      # only for machines not saved with `herdr machine add`; any of: ssh, session, command, enabled
+# ssh = "me@workbox.lan"
+
 [context]
 share_conversation = true # give workers a digest of the requester's recent conversation
 conversation_chars = 6000

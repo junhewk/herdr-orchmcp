@@ -142,7 +142,7 @@ def diff(cwd: str, ref: str, limit: int) -> str:
 def describe_files(cwd: str, files: list[str]) -> list[str]:
     out = []
     for f in files:
-        p = Path(f) if os.path.isabs(f) else Path(cwd) / f
+        p = Path(cwd) / os.path.expanduser(f)
         if p.is_file():
             try:
                 with p.open(errors="replace") as fh:

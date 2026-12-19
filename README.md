@@ -13,13 +13,13 @@ Claude Code / Codex ──MCP──▶ orchmcp mcp ──herdr──▶ worker p
 ```
 
 Just ask your main agent, for example: *"have Codex plan this, let dsh do the steps, then get a review
-from Claude"*.
+from Claude"*. The agents can also be on [your other machines](#other-machines): *"have Codex on workbox run the tests"*.
 
 ## What the main agent sees
 
 | Tool | Does |
 |---|---|
-| `delegate(task, agent?, role?, model?, effort?, context?, files?, after?, cwd?, isolate?, diff?, share_conversation?, name?)` | Opens a pane, starts the agent on a brief, and returns a handle (`w1`) at once. Several calls run in parallel. |
+| `delegate(task, agent?, machine?, role?, model?, effort?, context?, files?, after?, cwd?, isolate?, diff?, share_conversation?, name?)` | Opens a pane, starts the agent on a brief, and returns a handle (`w1`) at once. Several calls run in parallel. |
 | `wait(handles?, all?, timeout_s?)` | Blocks until jobs finish, ask a question, or stop at a prompt. Returns the worker's exact final message, the files it changed, the model and the time. |
 | `reply(handle, text, answers?)` | Answers a worker's question, or starts a follow-up turn in the same session. |
 | `status()`, `result(handle, part)`, `cancel(handle)`, `close(handles?)` | List jobs, get the full final message, turn steps or screen, interrupt a turn, close panes. |
@@ -70,6 +70,35 @@ effort = "high"
 instructions = "You are the tester. Write and run tests for the change; don't touch other code."
 ```
 
+## Other machines
+
+Your main agent can use the agents of every machine linked to herdr on the one it runs on. Each machine
+runs its own orchmcp, and yours talks to it over SSH:
+
+```
+laptop:   Claude Code / Codex ─▶ orchmcp ─▶ panes on the laptop
+                                    └─ ssh workbox orchmcp host ─▶ panes on workbox
+```
+
+1. On each other machine, install orchmcp: `herdr plugin install junhewk/herdr-orchmcp --yes`. herdr has to be running there.
+2. On the machine you work on, link them: `herdr machine add workbox`. Machines you linked already need nothing more.
+3. Check them: `orchmcp machines`
+
+   ```
+   workbox: ready; orchmcp 0.6.0; agents: dsh, codex, claude; default: dsh
+   ```
+
+Then ask for it (*"on workbox"*), or give a role a home of its own: `[roles.reviewer]` `machine = "workbox"`.
+Everything works as it does locally: `after` across machines, questions, follow-ups, `cancel`, the panes
+you can watch, and waking your main agent.
+
+- **Files stay where they are.** A worker changes that machine's copy of the project, and your main agent can't see those files. Use git to move work between machines. The brief, and with `diff` your uncommitted changes as text, go there; the report comes back.
+- **Folder:** the same one under that machine's home (`~/code/app` for `~/code/app`), or the `cwd` your agent names.
+- **Agent settings** (`[agents.*]`, the default agent, `max_live`) are that machine's own. Roles are yours.
+- **Lost connections:** the workers go on. orchmcp reconnects and picks up their results, also after a restart of your main agent. Jobs queued there for a free pane wait for the connection. A job you close while the machine is away is closed there once it is back.
+- **SSH has to work without a password prompt** (a key, or an agent that holds it), and the machine's host key must be known: connect once with `ssh workbox`.
+- A machine that isn't in herdr can go in the config: `[machines.workbox]` `ssh = "me@workbox.lan"`.
+
 ## Context sharing and result passing (the token side)
 
 - **Into the worker:** orchmcp builds the brief, not the main agent. The brief holds:
@@ -117,13 +146,14 @@ their questions and reads their results directly. (Without it you need `zstd`.)
 dsh plugin --profile dsh-tui add github:junhewk/dsh-orchmcp
 ```
 
+- **Asked "Install this plugin?" and got `stream did not contain valid UTF-8`?** A half-deleted non-Latin letter does that. Add `--yes`.
 - **Check or repeat the setup:** `orchmcp setup`, or `~/.local/bin/orchmcp setup` if that folder isn't on your PATH, as on a new Mac. Herdr only shows its output when it fails. Run it again after installing another agent; it adds what is missing and leaves existing settings alone.
 - **Update:** `herdr plugin update orchmcp`
 - **Remove:** `herdr plugin uninstall orchmcp`, then `claude mcp remove orchmcp -s user`, `codex mcp remove orchmcp` and `rm ~/.local/bin/orchmcp`
 - **From a checkout:** `bin/orchmcp setup && herdr plugin link .` A dsh-orchmcp checkout next to it is used if the plugin isn't installed in dsh-tui.
 
 Codex hides most of the environment from MCP servers and limits how long a call may take, so its
-entry in `~/.codex/config.toml` also lists the herdr variables and a 31-minute limit for `wait`.
+entry in `~/.codex/config.toml` also lists the herdr variables, `SSH_AUTH_SOCK` for other machines, and a 31-minute limit for `wait`.
 
 Run your agent inside herdr, so that `HERDR_PANE_ID` is set and orchmcp can open panes next to it
 and wake it. `orchmcp status` lists every session's jobs. `orchmcp watch` (or the herdr action
@@ -147,11 +177,13 @@ back up).
 orchmcp/mcp.py       MCP server: tools, descriptions, compact output
 orchmcp/jobs.py      job lifecycle, panes, briefs, wait, wake, state
 orchmcp/workers.py   Codex, Claude Code, pi, OpenCode, Hermes, and any other herdr agent as workers
+orchmcp/machines.py  other machines: the SSH connection, and keeping our copies of their jobs current
+orchmcp/host.py      `orchmcp host`: the other end of it
 orchmcp/dsh.py       dsh-tui adapter: inject socket, session log, question keys
 orchmcp/plugin.py    dsh-orchmcp client: load the plugin into workers, answers and events over its socket
 orchmcp/context.py   conversation digest, git diff, worktrees
 orchmcp/herdr.py     herdr CLI wrapper
-orchmcp/cli.py       orchmcp mcp | setup | status | watch
+orchmcp/cli.py       orchmcp mcp | setup | machines | status | watch
 orchmcp/setup.py     what `herdr plugin install` runs: the link, Claude Code, Codex
 orchmcp/_vendor/     tomli (MIT), to read TOML on Python 3.9 and 3.10
 bin/orchmcp          launcher (symlink it into ~/.local/bin)
@@ -160,7 +192,7 @@ herdr-plugin.toml    herdr plugin: the job-list pane
 
 The earlier Orca-style coordinator CLI (v0.1, then named orchd) is the first commit in the git history.
 
-Tests: `python3 -m unittest tests.test_jobs tests.test_workers`
+Tests: `python3 -m unittest tests.test_jobs tests.test_workers tests.test_machines`
 
 ## License
 

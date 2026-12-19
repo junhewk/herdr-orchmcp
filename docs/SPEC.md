@@ -1,4 +1,4 @@
-# orchmcp v0.5 — one-page spec
+# orchmcp v0.6 — one-page spec
 
 ## Goal
 
@@ -14,6 +14,7 @@ results, no screen reading, and no CLI output to parse.
 - No nesting: orchmcp has no tools inside its own workers (`ORCHMCP_JOB`; for Codex passed with `-c`, as it hides the environment).
 - No answering prompts that are the user's (trust, permissions).
 - No automatic merging of `isolate` worktrees.
+- No copying of files between machines: that is git's job.
 
 ## Facts this rests on (verified 2026-12-19, herdr 0.9.5, dsh-tui 0.21.3, dsh-core 0.3.0-rc.2)
 
@@ -47,13 +48,33 @@ results, no screen reading, and no CLI output to parse.
 - A turn that ended in an error while herdr still shows the agent working is being retried: keep waiting.
 - `agent`, `model` and `effort` come from the call, then the role, then `[agents.<name>]`. A role's model is not used when the call names another agent.
 
+## Other machines (`machines.py`, `host.py`)
+
+The requester's Manager keeps the job list, the order (`after`) and the wake-up. A job with `machine` runs in a second
+Manager on that machine, started as `ssh <target> orchmcp host`; here it is only a copy.
+
+- **Why a second Manager, not `herdr --machine`:** herdr forwards pane commands, but session records, inject sockets and worktrees are files there, and the worker has to be followed while the connection is down.
+- **Which machines:** those saved in herdr (`herdr machine list --json`: label, target, session), plus `[machines.*]`. The model can't reach any other host.
+- **Protocol:** one JSON line per request, one per answer, strictly in turn: `hello` (protocol number, session key), `check`, `delegate`, `poll`, `reply`, `cancel`, `close`, `result`. Lines that aren't answers (login messages) are skipped.
+- **`check` before anything is created:** unreachable, no such folder, agent not installed: `delegate` fails at once and says why.
+- **Same handle on both sides.** The session there is `<requester session>@<id of this machine>`, so requesters can't see each other's jobs. The id is stored, as macOS changes its hostname.
+- **`delegate` can be repeated:** a job has a uuid, so if only the answer got lost it isn't started twice. A job that may have arrived is never given up: once there is contact it is adopted, or closed there if it was cancelled here meanwhile.
+- **`reply` can be repeated:** a token marks the same reply sent again after a lost answer.
+- **Reports are counted** (`news`), and a collected one is acknowledged by its number: two questions in one turn look alike otherwise.
+- **A worker is written down before it is started,** and a host finishes that step before it ends.
+- **One host per session:** it holds a file lock. A new connection ends a host left over from a broken one. A host that hears nothing for 120 s ends itself.
+- **Pace:** `poll` every 1.5 s while a job runs there, else every 10 s, and no connection at all when nothing is open. It carries only jobs that changed, and which results were collected, so that panes there can be reused.
+- **PATH:** SSH gives a bare one, so the host asks the user's shell for the one it has in a pane.
+- **Roles** (instructions, read-only, which agent) come from the requester's settings; agents, their arguments and `max_live` from the machine that runs the job.
+- **Locks:** a Link's before a Manager's, never the other way round.
+
 ## Data model
 
 One Manager per MCP server process (= one requester session). Its state is saved in
 `~/.local/state/orchmcp/sessions/<session>.json`, and a restarted server reloads it.
 
 Job: `id` (w1…), `uid`, `agent`, `role`, `read_only`, `model`, `effort`, `task`, `context`, `files`, `after`, `cwd`, `branch?`, `status`, `pane`, `tab`,
-`session`, `record?`, `socket?`, `answer_socket?`, `reports?`, `target` (the turn being awaited), `result` {turn, final, reason, model, files,
+`session`, `machine?`, `via?`, `offered`, `sent`, `away?`, `drop`, `news`, `unseen`, `record?`, `socket?`, `answer_socket?`, `reports?`, `target` (the turn being awaited), `result` {turn, final, reason, model, files,
 tool_calls, seconds}, `question` {call, questions}, `delivered`, `error`, `brief`.
 
 Status: `queued → starting → working ⇄ question → done → (reply) working … → closed`. `starting` and
@@ -105,6 +126,7 @@ registration or a file of that name that isn't ours stays as it is.
 - v0.4: a job run from the plugin's events alone folds to the same turns as the log; a `codex exec` session delegates, and the worker answers from the conversation digest.
 - Install: the real `herdr plugin install`, `update` and `dsh plugin add` in empty homes, then a live worker on the installed plugin.
 - v0.5, per agent (Claude Code, Codex, pi, OpenCode, Hermes, report file): task, follow-up, question, answer, cancel, continue. Reviewers of four agents could not write. An OpenCode planner, pi worker and Codex reviewer ran in a row through `after`.
-- v0.5: a Claude Code reviewer, started through orchmcp, reviewed the change itself; its ten findings are fixed and tested.
+- v0.5: a Claude Code reviewer, started through orchmcp, reviewed the change itself; its ten findings are fixed and tested. In v0.6 another one found eight; the same.
 - v0.5.1: the same on Python 3.9, which macOS ships.
-- 76 unit tests: `python3 -m unittest tests.test_jobs tests.test_workers`.
+- v0.6, from one Linux machine to another over real SSH: a Codex job there, its report used by a local dsh job, a follow-up through a killed connection, a result collected by a restarted requester, cancel, close, and Claude Code stopping at its trust prompt there. Not yet run from or to a Mac.
+- 108 unit tests: `python3 -m unittest tests.test_jobs tests.test_workers tests.test_machines`.

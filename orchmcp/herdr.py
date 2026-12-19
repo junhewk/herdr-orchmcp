@@ -15,13 +15,14 @@ class HerdrError(RuntimeError):
 
 
 class Herdr:
-    def __init__(self, bin_path: str | None = None):
+    def __init__(self, bin_path: str | None = None, session: str | None = None):
         self.bin = bin_path or os.environ.get("HERDR_BIN_PATH") or "herdr"
+        self.base = [self.bin, *(["--session", session] if session and session != "default" else [])]
 
     # -- plumbing -----------------------------------------------------------
 
     def _run(self, args: list[str], timeout: float = 30) -> subprocess.CompletedProcess:
-        return subprocess.run([self.bin, *args], capture_output=True, text=True, timeout=timeout)
+        return subprocess.run([*self.base, *args], capture_output=True, text=True, timeout=timeout)
 
     def _json(self, args: list[str], timeout: float = 30) -> dict:
         p = self._run(args, timeout)
@@ -41,6 +42,14 @@ class Herdr:
         """Live agents keyed by pane id."""
         res = self._json(["agent", "list"])
         return {a["pane_id"]: a for a in res.get("agents", [])}
+
+    def machines(self) -> list[dict]:
+        """The machines saved with `herdr machine add`: label, target, session, enabled."""
+        try:
+            rows = json.loads(self._run(["machine", "list", "--json"], 5).stdout)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return []
+        return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
 
     def pane(self, pane_id: str) -> dict | None:
         try:
@@ -104,7 +113,7 @@ class Herdr:
 
     def start_agent(self, pane_id: str, name: str, kind: str, args: list[str]) -> subprocess.Popen:
         """Start one of herdr's known agents in a shell pane. Returns at once; herdr waits until it is ready."""
-        return subprocess.Popen([self.bin, "agent", "start", name, "--kind", kind, "--pane", pane_id, "--", *args],
+        return subprocess.Popen([*self.base, "agent", "start", name, "--kind", kind, "--pane", pane_id, "--", *args],
                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def rename(self, pane_id: str, name: str) -> None:
