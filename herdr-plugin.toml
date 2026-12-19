@@ -1,0 +1,31 @@
+id = "orchd"
+name = "orchd"
+version = "0.1.0"
+min_herdr_version = "0.9.5"
+description = "Orca-style orchestration for dsh-tui workers in herdr panes: runs, task DAGs, dispatches, coordinator inbox, decision gates."
+platforms = ["linux", "macos"]
+
+# Advance every run that owns the pane whose agent changed state (worker finished a turn,
+# asked, got blocked, exited; coordinator went idle and can be woken).
+[[events]]
+on = "pane.agent_status_changed"
+command = ["bin/orchd", "hook"]
+
+# Live board: tasks, workers, inbox, gates. Runs the tick loop while open.
+[[panes]]
+id = "board"
+title = "orchd board"
+placement = "tab"
+command = ["bin/orchd", "board"]
+
+[[actions]]
+id = "board"
+title = "orchd: open board"
+contexts = ["workspace"]
+command = ["sh", "-c", "exec \"${HERDR_BIN_PATH:-herdr}\" plugin pane open --plugin orchd --entrypoint board --placement tab --focus"]
+
+[[actions]]
+id = "board-popup"
+title = "orchd: board (popup)"
+contexts = ["workspace"]
+command = ["sh", "-c", "exec \"${HERDR_BIN_PATH:-herdr}\" plugin pane open --plugin orchd --entrypoint board --placement popup --width 90% --height 85%"]

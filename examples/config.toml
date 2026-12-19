@@ -1,0 +1,38 @@
+# ~/.config/orchd/config.toml — every key is optional; these are the defaults.
+
+[worker]
+# Typed into each worker pane. Example for a dedicated dsh profile:
+#   command = ["dsh-tui", "--profile", "worker"]
+command = ["dsh-tui"]
+# Agent label herdr reports for the worker (dsh-tui reports itself as "dsh-tui").
+agent = "dsh-tui"
+# Warn once if the worker's screen never shows this model ("" turns the check off).
+# dsh-tui takes its model from ~/.dsh-tui/model.json, which outranks the profile.
+expect_model = "qwen4-35b-a3b"
+# Send /new before every task after the first, so each task starts with a clean context.
+fresh_session = true
+new_session_command = "/new"
+ready_timeout_s = 90
+# Workers per "orchd <run>" tab (2x2 grid), then another tab.
+per_tab = 4
+
+[engine]
+# Reminders when a worker ends its turn without `orchd done`, before the dispatch is "stalled".
+nudges = 1
+# Press Enter again if a prompt shows no activity after this many seconds.
+submit_retry_s = 20
+# A worker whose agent vanished this long ago is treated as exited.
+gone_grace_s = 15
+# Characters of each dependency's report copied into a dependent task's brief.
+dep_result_chars = 2500
+# Failed starts/exits of one task before it fails for good.
+max_failed_dispatches = 3
+
+[coordinator]
+# "prompt": type a one-line wake into the coordinator pane when its agent is idle (Orca-style).
+# "notify": herdr notification only. "off": nothing (use `orchd check --wait`).
+wake = "prompt"
+
+[notify]
+# herdr notifications for questions, escalations, stalls, failures and a settled run.
+enabled = true

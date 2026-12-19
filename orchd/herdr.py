@@ -1,0 +1,120 @@
+"""Thin wrapper over the `herdr` CLI. Every call is one subprocess; results are JSON."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+
+
+class HerdrError(RuntimeError):
+    def __init__(self, code: str, message: str):
+        super().__init__(f"{code}: {message}")
+        self.code = code
+        self.message = message
+
+
+class Herdr:
+    def __init__(self, bin_path: str | None = None):
+        self.bin = bin_path or os.environ.get("HERDR_BIN_PATH") or "herdr"
+
+    # -- plumbing -----------------------------------------------------------
+
+    def _run(self, args: list[str], timeout: float = 30) -> subprocess.CompletedProcess:
+        return subprocess.run([self.bin, *args], capture_output=True, text=True, timeout=timeout)
+
+    def _json(self, args: list[str], timeout: float = 30) -> dict:
+        p = self._run(args, timeout)
+        if p.returncode != 0:
+            raise _error(p)
+        out = p.stdout.strip()
+        if not out:
+            return {}
+        try:
+            return json.loads(out).get("result", {})
+        except ValueError:
+            return {"text": out}
+
+    # -- queries ------------------------------------------------------------
+
+    def agents(self) -> dict[str, dict]:
+        """Live agents keyed by pane id."""
+        res = self._json(["agent", "list"])
+        return {a["pane_id"]: a for a in res.get("agents", [])}
+
+    def pane(self, pane_id: str) -> dict | None:
+        try:
+            return self._json(["pane", "get", pane_id]).get("pane")
+        except HerdrError as e:
+            if "not_found" in e.code or "not found" in e.message:
+                return None
+            raise
+
+    def read(self, pane_id: str, source: str = "visible", lines: int | None = None) -> str:
+        args = ["pane", "read", pane_id, "--source", source]
+        if lines:
+            args += ["--lines", str(lines)]
+        p = self._run(args)
+        if p.returncode != 0:
+            raise _error(p)
+        return p.stdout
+
+    # -- layout -------------------------------------------------------------
+
+    def tab_create(self, workspace: str | None, cwd: str, label: str, env: dict | None = None) -> tuple[str, str]:
+        args = ["tab", "create", "--cwd", cwd, "--label", label, "--no-focus", *_env_args(env)]
+        if workspace:
+            args += ["--workspace", workspace]
+        res = self._json(args)
+        return res["tab"]["tab_id"], res["root_pane"]["pane_id"]
+
+    def split(self, pane_id: str, direction: str, cwd: str, env: dict | None = None) -> str:
+        res = self._json(["pane", "split", pane_id, "--direction", direction, "--cwd", cwd, "--no-focus", *_env_args(env)])
+        return res["pane"]["pane_id"]
+
+    def close(self, pane_id: str) -> None:
+        self._json(["pane", "close", pane_id])
+
+    # -- input --------------------------------------------------------------
+
+    def run(self, pane_id: str, command: str) -> None:
+        self._json(["pane", "run", pane_id, command])
+
+    def submit(self, pane_id: str, text: str) -> None:
+        """Type one line into the pane and press Enter."""
+        self._json(["pane", "send-text", pane_id, text])
+        self._json(["pane", "send-keys", pane_id, "enter"])
+
+    def keys(self, pane_id: str, *keys: str) -> None:
+        self._json(["pane", "send-keys", pane_id, *keys])
+
+    # -- agents & ui --------------------------------------------------------
+
+    def rename(self, pane_id: str, name: str) -> None:
+        self._json(["agent", "rename", pane_id, name])
+
+    def focus(self, pane_id: str) -> None:
+        self._json(["agent", "focus", pane_id])
+
+    def notify(self, title: str, body: str = "", sound: str = "none") -> None:
+        args = ["notification", "show", title[:80], "--sound", sound]
+        if body:
+            args += ["--body", body[:200]]
+        self._json(args)
+
+
+def _env_args(env: dict | None) -> list[str]:
+    out: list[str] = []
+    for k, v in (env or {}).items():
+        out += ["--env", f"{k}={v}"]
+    return out
+
+
+def _error(p: subprocess.CompletedProcess) -> HerdrError:
+    for stream in (p.stderr, p.stdout):
+        try:
+            err = json.loads(stream)["error"]
+            return HerdrError(str(err.get("code", "error")), str(err.get("message", "")))
+        except (ValueError, KeyError, TypeError):
+            continue
+    return HerdrError("cli", (p.stderr or p.stdout).strip() or f"exit {p.returncode}")
