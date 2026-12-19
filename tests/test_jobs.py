@@ -728,6 +728,44 @@ class Conversation(unittest.TestCase):
         self.assertEqual(out, "User: Let's refactor the parser.\n\nAssistant: Plan: split lexer.\n\nUser: Keep the public API.")
         self.assertEqual(short, "User: Keep the public API.")
 
+    def test_digest_reads_codex_rollout(self):
+        sid = "01a28cd2-f051-7b32-8457-cd90c24da5ad"
+        with tempfile.TemporaryDirectory() as d:
+            proj = Path(d) / "2026" / "12" / "19"
+            proj.mkdir(parents=True)
+
+            def done(thread, item):
+                return {"type": "event_msg",
+                        "payload": {"type": "item_completed", "thread_id": thread, "item": item}}
+
+            rows = [
+                # response_item lines repeat the same messages and add system instructions
+                {"type": "response_item", "payload": {"type": "message", "role": "user",
+                                                      "content": [{"type": "input_text", "text": "duplicate"}]}},
+                done("other-thread", {"type": "UserMessage", "content": [{"type": "text", "text": "another session"}]}),
+                done(sid, {"type": "McpToolCall", "content": [{"type": "text", "text": "tool noise"}]}),
+                done(sid, {"type": "UserMessage", "content": [{"type": "text", "text": "Call the probe ping tool once."}]}),
+                "not json at all",
+                "null",
+                {"type": "event_msg", "payload": {"type": "item_completed", "thread_id": sid,
+                                                  "item": "not a dict"}},
+                # assistant content blocks use a capital-T "Text" here
+                done(sid, {"type": "AgentMessage", "content": [{"type": "Text", "text": "I’ll send one probe ping."}]}),
+                done(sid, {"type": "AgentMessage", "content": [{"type": "Text", "text": "PROBE DONE"}]}),
+            ]
+            lines = [r if isinstance(r, str) else json.dumps(r) for r in rows]
+            (proj / f"rollout-2026-12-19T14-42-44-{sid}.jsonl").write_text("\n".join(lines))
+            old_c, old_x = context.CLAUDE_PROJECTS, context.CODEX_SESSIONS
+            context.CLAUDE_PROJECTS = Path(d) / "no-claude-here"
+            context.CODEX_SESSIONS = Path(d)
+            try:
+                out = context.conversation_digest(sid, 4000)
+                bad = context.conversation_digest("../*", 4000)
+            finally:
+                context.CLAUDE_PROJECTS, context.CODEX_SESSIONS = old_c, old_x
+        self.assertEqual(out, "User: Call the probe ping tool once.\n\nAssistant: I’ll send one probe ping.\n\nAssistant: PROBE DONE")
+        self.assertEqual(bad, "")
+
 
 class Protocol(Base):
     def test_initialize_and_tools(self):
@@ -752,6 +790,32 @@ class Protocol(Base):
         self.assertIn("w1 starting", msgs[0]["result"]["content"][0]["text"])
         self.assertTrue(msgs[1]["result"]["isError"])
         self.assertIn("unknown job", msgs[1]["result"]["content"][0]["text"])
+
+    def test_codex_initialize_sets_agent_and_thread_id(self):
+        out = io.StringIO()
+        s = mcp.Server(self.m, out=out)
+        state_path = self.m.state_path
+        s.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                  "params": {"protocolVersion": "2025-06-18", "clientInfo": {"name": "codex-mcp-client"}}})
+        self.assertEqual(self.m.parent.agent, "Codex")
+        s._call(2, {"name": "status", "_meta": {"threadId": "th-42"}})
+        self.assertEqual(self.m.parent.session_id, "th-42")
+        self.assertEqual(self.m.state_path, state_path)  # computed once at construction
+        s._call(3, {"name": "status"})  # no _meta: session_id stays
+        self.assertEqual(self.m.parent.session_id, "th-42")
+        s._call(4, {"name": "status", "_meta": {"threadId": 7}})  # non-string: ignored
+        self.assertEqual(self.m.parent.session_id, "th-42")
+
+    def test_claude_initialize_ignores_meta_thread(self):
+        out = io.StringIO()
+        s = mcp.Server(self.m, out=out)
+        s.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                  "params": {"protocolVersion": "2025-06-18", "clientInfo": {"name": "claude-code"}}})
+        self.assertEqual(self.m.parent.agent, "Claude Code")
+        s._call(2, {"name": "status", "_meta": {"threadId": "th-42"}})
+        self.assertEqual(self.m.parent.session_id, "sess-1")
+        s.handle({"jsonrpc": "2.0", "id": 3, "method": "initialize", "params": {}})  # no clientInfo
+        self.assertEqual(self.m.parent.agent, "Claude Code")
 
 
 if __name__ == "__main__":

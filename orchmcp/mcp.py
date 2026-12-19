@@ -224,6 +224,9 @@ class Server:
             return  # a response to something we never asked
         if method == "initialize":
             want = params.get("protocolVersion")
+            info = params.get("clientInfo")
+            if isinstance(info, dict) and "codex" in str(info.get("name") or "").lower():
+                self.m.parent.agent = "Codex"
             self.reply(mid, {
                 "protocolVersion": want if want in PROTOCOLS else PROTOCOLS[0],
                 "capabilities": {"tools": {"listChanged": False}},
@@ -241,6 +244,12 @@ class Server:
 
     def _call(self, mid, params: dict) -> None:
         name = params.get("name", "")
+        if self.m.parent.agent == "Codex":
+            meta = params.get("_meta")
+            if isinstance(meta, dict):
+                tid = meta.get("threadId")
+                if isinstance(tid, str) and tid:
+                    self.m.parent.session_id = tid  # state path and brief dir stay as constructed
         try:
             text = call_tool(self.m, name, params.get("arguments") or {})
             self.reply(mid, {"content": [{"type": "text", "text": text}], "isError": False})

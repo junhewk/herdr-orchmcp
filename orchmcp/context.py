@@ -9,31 +9,28 @@ import subprocess
 from pathlib import Path
 
 CLAUDE_PROJECTS = Path.home() / ".claude" / "projects"
+CODEX_SESSIONS = Path.home() / ".codex" / "sessions"
 
 # Harness-injected user turns that are not the user's words.
 _NOISE = re.compile(r"^\s*<(system-reminder|command-|local-command|task-notification|user-prompt-submit-hook|bash-)", re.I)
+# session ids go into glob patterns; anything else could escape the search tree.
+_SESSION_OK = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
-def conversation_digest(session_id: str | None, limit: int, per_message: int = 1500) -> str:
-    """Recent user and assistant text from a Claude Code transcript, newest last, about `limit` chars.
-
-    Tool calls, tool output and thinking are left out: the worker gets what was said and decided,
-    not what was read.
-    """
-    if not session_id or limit <= 0:
-        return ""
-    path = next(CLAUDE_PROJECTS.glob(f"*/{session_id}.jsonl"), None)
-    if not path:
-        return ""
-    msgs: list[str] = []
+def _claude_messages(path: Path) -> list[tuple[str, str]]:
+    """(role, text) pairs from a Claude Code transcript, in file order. Tool use, tool results,
+    thinking and sidechain/meta turns are left out."""
+    msgs: list[tuple[str, str]] = []
     try:
         lines = path.read_text(errors="replace").splitlines()
     except OSError:
-        return ""
+        return msgs
     for line in lines:
         try:
             e = json.loads(line)
         except ValueError:
+            continue
+        if not isinstance(e, dict):
             continue
         if e.get("isSidechain") or e.get("isMeta") or e.get("type") not in ("user", "assistant"):
             continue
@@ -42,12 +39,69 @@ def conversation_digest(session_id: str | None, limit: int, per_message: int = 1
             text = content
         else:
             text = "\n".join(b.get("text", "") for b in content or [] if isinstance(b, dict) and b.get("type") == "text")
+        msgs.append(("User" if e["type"] == "user" else "Assistant", text))
+    return msgs
+
+
+def _codex_messages(path: Path, session_id: str) -> list[tuple[str, str]]:
+    """(role, text) pairs from a Codex rollout file, in file order. Only `item_completed` events of
+    this thread's UserMessage and AgentMessage items count; `response_item` lines repeat the same
+    messages and add system instructions, so they are ignored."""
+    msgs: list[tuple[str, str]] = []
+    try:
+        lines = path.read_text(errors="replace").splitlines()
+    except OSError:
+        return msgs
+    for line in lines:
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(e, dict) or e.get("type") != "event_msg":
+            continue
+        payload = e.get("payload")
+        if not isinstance(payload, dict) or payload.get("type") != "item_completed":
+            continue
+        if payload.get("thread_id") != session_id:
+            continue
+        item = payload.get("item")
+        if not isinstance(item, dict):
+            continue
+        itype = str(item.get("type") or "")
+        if itype not in ("UserMessage", "AgentMessage"):
+            continue
+        parts = []
+        for b in item.get("content") or []:
+            if isinstance(b, dict) and str(b.get("type") or "").lower() == "text" and isinstance(b.get("text"), str):
+                parts.append(b["text"])
+        msgs.append(("User" if itype == "UserMessage" else "Assistant", "\n".join(parts)))
+    return msgs
+
+
+def conversation_digest(session_id: str | None, limit: int, per_message: int = 1500) -> str:
+    """Recent user and assistant text from a Claude Code or Codex transcript, newest last, about `limit` chars.
+
+    Tool calls, tool output and thinking are left out: the worker gets what was said and decided,
+    not what was read.
+    """
+    if not session_id or limit <= 0:
+        return ""
+    if not _SESSION_OK.match(session_id):
+        return ""
+    path = next(CLAUDE_PROJECTS.glob(f"*/{session_id}.jsonl"), None)
+    if path:
+        pairs = _claude_messages(path)
+    else:
+        path = next(CODEX_SESSIONS.glob(f"*/*/*/rollout-*-{session_id}.jsonl"), None)
+        pairs = _codex_messages(path, session_id) if path else []
+    msgs: list[str] = []
+    for role, text in pairs:
         text = text.strip()
         if not text or _NOISE.match(text):
             continue
         if len(text) > per_message:
             text = text[:per_message] + " […]"
-        msgs.append(("User: " if e["type"] == "user" else "Assistant: ") + text)
+        msgs.append(role + ": " + text)
     out: list[str] = []
     used = 0
     for m in reversed(msgs):
