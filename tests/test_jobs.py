@@ -8,6 +8,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -91,6 +92,7 @@ class FakeAdapter:
         self.log = {}  # session id -> events
         self.injected = []
         self.answered = []
+        self.socks = []  # the answer_socket each events() call was given
         self.refuse = None
 
     def launch_command(self, command, brief, inline):
@@ -108,7 +110,8 @@ class FakeAdapter:
         sid = self.sessions.get(pane)
         return {"sessionId": sid, "socketPath": f"/sock/{sid}"} if sid else None
 
-    def events(self, sid):
+    def events(self, sid, sock=None):
+        self.socks.append(sock)
         return self.log.get(sid, [])
 
     def inject(self, sock, text):
@@ -433,16 +436,20 @@ class Plugin(Base):
         self.cfg["worker"]["plugin"] = str(self.entry.parent)
 
     def serve(self, path, reply):
+        """One connection per `reply` — a line, or one per connection in order; records what was asked."""
         got = []
+        replies = [reply] if isinstance(reply, str) else list(reply)
         srv = socket.socket(socket.AF_UNIX)
         srv.bind(str(path))
         srv.listen()
 
         def run():
-            c, _ = srv.accept()
-            with c, c.makefile("r") as f:
-                got.append(json.loads(f.readline()))
-                c.sendall(reply.encode())
+            for r in replies:
+                c, _ = srv.accept()
+                with c, c.makefile("r") as f:
+                    got.append(json.loads(f.readline()))
+                    c.sendall(r.encode())
+            srv.close()
         t = threading.Thread(target=run, daemon=True)
         t.start()
         self.addCleanup(srv.close)
@@ -534,6 +541,61 @@ class Plugin(Base):
         with self.assertRaisesRegex(JobError, "did not take the answer"):
             self.m.reply(jid, "No")
         self.assertEqual(self.m.jobs[jid]["status"], "question")
+
+    def log_fallback(self, a, events=None):
+        """Point a DshAdapter's session-log fallback at `events` instead of a real session log."""
+        a._log_events = lambda sid: list(events or [])
+        return a
+
+    def test_events_come_incrementally_from_the_socket(self):
+        path = self.dir / "ev.sock"
+        got = self.serve(path, [
+            json.dumps({"v": 1, "ok": True, "events": turn(1), "next": 2}),
+            json.dumps({"v": 1, "ok": True, "events": turn(2), "next": 4}),
+        ])
+        a = DshAdapter(self.h)
+        self.assertEqual(a.events("s1", str(path)), turn(1))
+        self.assertEqual(a.events("s1", str(path)), turn(1) + turn(2))
+        self.assertEqual([(g["op"], g["session"], g["after"]) for g in got],
+                         [("events", "s1", 0), ("events", "s1", 2)])
+
+    def test_no_session_falls_back_to_the_log_until_the_socket_works(self):
+        path = self.dir / "ev.sock"
+        got = self.serve(path, [
+            json.dumps({"v": 1, "ok": False, "code": "no-session", "error": "not live yet"}),
+            json.dumps({"v": 1, "ok": True, "events": turn(1), "next": 2}),
+        ])
+        a = self.log_fallback(DshAdapter(self.h), [{"type": "log"}])
+        self.assertEqual(a.events("s1", str(path)), [{"type": "log"}])
+        self.assertEqual(a.events("s1", str(path)), turn(1))
+        self.assertEqual([g["after"] for g in got], [0, 0])  # the socket was tried again, from where it left off
+
+    def test_bad_request_falls_back_and_the_socket_is_not_contacted_again(self):
+        path = self.dir / "ev.sock"
+        got = self.serve(path, json.dumps({"v": 1, "ok": False, "code": "bad-request", "error": "older plugin"}))
+        a = self.log_fallback(DshAdapter(self.h), [{"type": "log"}])
+        self.assertEqual(a.events("s1", str(path)), [{"type": "log"}])
+        with mock.patch.object(plugin, "events", side_effect=AssertionError("the socket was contacted again")):
+            self.assertEqual(a.events("s1", str(path)), [{"type": "log"}])
+        self.assertEqual(len(got), 1)
+
+    def test_missing_socket_file_falls_back_to_the_log_once(self):
+        a = self.log_fallback(DshAdapter(self.h), [{"type": "log"}])
+        with mock.patch("orchmcp.jobs._log") as logged:
+            self.assertEqual(a.events("s1", str(self.dir / "gone.sock")), [{"type": "log"}])
+            self.assertEqual(a.events("s1", str(self.dir / "gone.sock")), [{"type": "log"}])
+        self.assertEqual(logged.call_count, 1)  # one line, then the log for good
+
+    def test_manager_follows_the_worker_through_its_answer_socket(self):
+        jid, pane = self.run_job()
+        sid = self.a.boot(pane)
+        self.m.tick()
+        self.a.log[sid] += turn(1, final="ok")
+        self.m.tick()
+        self.m.wait(timeout_s=0)
+        want = self.m.jobs[jid]["answer_socket"]
+        self.assertTrue(want)
+        self.assertEqual(set(self.a.socks), {want})
 
 
 class Wake(Base):

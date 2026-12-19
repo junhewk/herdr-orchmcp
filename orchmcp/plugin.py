@@ -1,4 +1,5 @@
-"""The companion dsh plugin (dsh-orchmcp): answer a worker's questions over a socket.
+"""The companion dsh plugin (dsh-orchmcp): answer a worker's questions and follow its
+turns over a socket.
 
 Optional. When a checkout is found, workers start with `dsh-tui --patch <overlay>`, which
 loads the plugin for that worker only. Each worker gets its own socket path in
@@ -20,6 +21,10 @@ SIBLING = Path(__file__).resolve().parents[2] / "dsh-orchmcp"
 
 class Unavailable(Exception):
     """No usable plugin in this worker, and nothing was answered: typing the answer is safe."""
+
+
+class NoSession(Unavailable):
+    """The plugin is there, but this session is not live in it right now."""
 
 
 class Refused(Exception):
@@ -85,12 +90,8 @@ def option_index(answer: str, options: list[str]) -> int | None:
     return None
 
 
-def answer(path: str, questions: list[dict], answers: list[str], timeout: float = 5) -> None:
-    msg = {
-        "v": PROTOCOL, "op": "answer",
-        "questions": [{"id": q.get("id"), "question": q.get("question")} for q in questions],
-        "answers": [to_answer(q, a) for q, a in zip(questions, answers)],
-    }
+def _request(path: str, msg: dict, timeout: float) -> dict:
+    """One NDJSON message over the plugin's socket; the reply object, or why there is none."""
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(timeout)
     with s:
@@ -104,8 +105,37 @@ def answer(path: str, questions: list[dict], answers: list[str], timeout: float 
                 reply = json.loads(f.readline())
         except (OSError, ValueError) as e:
             raise Refused(f"no reply from the worker's plugin ({e})") from e
+    if not isinstance(reply, dict):
+        raise Refused("the worker's plugin did not reply with a JSON object")
+    return reply
+
+
+def answer(path: str, questions: list[dict], answers: list[str], timeout: float = 5) -> None:
+    msg = {
+        "v": PROTOCOL, "op": "answer",
+        "questions": [{"id": q.get("id"), "question": q.get("question")} for q in questions],
+        "answers": [to_answer(q, a) for q, a in zip(questions, answers)],
+    }
+    reply = _request(path, msg, timeout)
     if reply.get("ok"):
         return
     if reply.get("code") in ("version", "unsupported"):
         raise Unavailable(reply.get("error", ""))
     raise Refused(reply.get("error", "refused"))
+
+
+def events(path: str, session: str, after: int, timeout: float = 2) -> tuple[list[dict], int]:
+    """(events since `after`, the `after` to send next time), from the worker's plugin."""
+    msg = {"v": PROTOCOL, "op": "events", "session": session, "after": after}
+    try:
+        reply = _request(path, msg, timeout)
+    except Refused as e:
+        raise Unavailable(str(e)) from e
+    if not reply.get("ok"):
+        if reply.get("code") == "no-session":
+            raise NoSession(reply.get("error", ""))
+        raise Unavailable(reply.get("error") or f"refused with code {reply.get('code')!r}")
+    ev, nxt = reply.get("events"), reply.get("next")
+    if not isinstance(ev, list) or not isinstance(nxt, int):
+        raise Unavailable("the worker's plugin replied with a malformed events payload")
+    return ev, nxt

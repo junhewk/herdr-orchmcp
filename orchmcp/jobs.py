@@ -66,6 +66,8 @@ class DshAdapter:
     def __init__(self, h: Herdr):
         self.h = h
         self._readers: dict[str, dsh.LogReader] = {}
+        self._streams: dict[str, list] = {}  # session -> [events so far, next `after`], from its plugin
+        self._log_only: set[str] = set()     # sessions whose plugin socket failed for good
 
     def launch_command(self, command: list[str], brief: Path, inline: bool) -> str:
         base = shlex.join([*command, "--"])
@@ -79,7 +81,24 @@ class DshAdapter:
         recs = dsh.sessions_for_pids(self.h.pids(pane))
         return recs[-1] if recs else None
 
-    def events(self, session_id: str) -> list[dict]:
+    def events(self, session_id: str, sock: str | None = None) -> list[dict]:
+        """The worker's turns so far: through its plugin's socket when it has one, the session log otherwise."""
+        if not sock or session_id in self._log_only:
+            return self._log_events(session_id)
+        state = self._streams.setdefault(session_id, [[], 0])
+        try:
+            new, after = plugin.events(sock, session_id, state[1])
+        except plugin.NoSession:
+            return self._log_events(session_id)  # not live in the plugin yet: try its socket again next time
+        except plugin.Unavailable as e:
+            self._log_only.add(session_id)
+            _log(f"events of {session_id} from the session log, not the plugin: {e}")
+            return self._log_events(session_id)
+        state[0].extend(new)
+        state[1] = after
+        return state[0]
+
+    def _log_events(self, session_id: str) -> list[dict]:
         r = self._readers.get(session_id)
         if r is None:
             path = dsh.find_log(session_id)
@@ -218,7 +237,7 @@ class Manager:
                     self.adapter.answer(job["pane"], questions, ans, job.get("answer_socket"))
                 except plugin.Refused as e:
                     refused = e
-                recorded = dsh.wait_for(lambda: dsh.question_answer(self.adapter.events(job["session"]), call),
+                recorded = dsh.wait_for(lambda: dsh.question_answer(self._events(job), call),
                                         1 if refused else 6, 0.4)
                 if refused and not recorded:
                     raise JobError(f"{jid} did not take the answer: {refused}. Call wait to see where it is now")
@@ -232,7 +251,7 @@ class Manager:
             if st in ("done", "cancelled"):
                 if not job["socket"]:
                     raise JobError(f"{jid} has no session to continue")
-                started = max(dsh.turns(self.adapter.events(job["session"])) or [0])
+                started = max(dsh.turns(self._events(job)) or [0])
                 self.adapter.inject(job["socket"], text)
                 job.update(status="working", target=started + 1, delivered=False, cancel_requested=False,
                            finished=None, started=self.clock())
@@ -289,7 +308,7 @@ class Manager:
                     raise JobError(f"{jid} has no pane")
                 lines = [l for l in self.h.read(job["pane"], "visible").splitlines() if l.strip()]
                 return {"id": jid, "screen": "\n".join(lines[-60:])}
-            ts = dsh.turns(self.adapter.events(job["session"])) if job["session"] else {}
+            ts = dsh.turns(self._events(job)) if job["session"] else {}
             if part == "turn":
                 n = (job["result"] or {}).get("turn") or (max(ts) if ts else None)
                 t = ts.get(n) if n else None
@@ -408,7 +427,7 @@ class Manager:
             return True
         job["missing_since"] = None
 
-        ts = dsh.turns(self.adapter.events(job["session"]))
+        ts = dsh.turns(self._events(job))
         if not ts:
             return False
         latest = ts[max(ts)]
@@ -495,6 +514,10 @@ class Manager:
         if not job:
             raise JobError(f"unknown job {jid!r}; known: {', '.join(self.jobs) or 'none'}")
         return job
+
+    def _events(self, job: dict) -> list[dict]:
+        """The job's events, through its plugin's answer socket when it has one."""
+        return self.adapter.events(job["session"], job.get("answer_socket"))
 
     def _live_count(self) -> int:
         return sum(1 for j in self.jobs.values() if j["status"] in LIVE and j["pane"])
