@@ -11,10 +11,10 @@ import json
 import os
 import shutil
 import subprocess
-import tomllib
 from pathlib import Path
 
 from . import plugin, workers
+from .compat import tomllib
 from .config import CONFIG_PATH, load_config
 
 LAUNCHER = Path(__file__).resolve().parents[1] / "bin" / "orchmcp"
@@ -44,6 +44,8 @@ def main() -> int:
         say(f'{default} is not on your PATH; set another default in {CONFIG_PATH}: [worker] agent = "{(found or ["codex"])[0]}"')
     if "dsh" in found and not plugin.installed() and not plugin.find("auto"):
         say(f"for dsh-tui workers, to answer their questions without typing: {DSH_PLUGIN}")
+    if str(link.parent) not in os.environ.get("PATH", "").split(os.pathsep):
+        say(f"{link.parent} is not on your PATH; that is fine for the agents, but type {link} to run orchmcp yourself")
     say("done. Start Claude Code or Codex in a herdr pane to use it")
     return 0
 

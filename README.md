@@ -107,7 +107,7 @@ herdr plugin install junhewk/herdr-orchmcp
 ```
 
 This links `orchmcp` into `~/.local/bin` and registers it with Claude Code and Codex, whichever you
-have. Start your agent in a herdr pane and it has the tools. You need Python 3.11+, herdr 0.9.5+ and at
+have. Start your agent in a herdr pane and it has the tools. You need Python 3.9+ (the one that comes with macOS is fine), herdr 0.9.5+ and at
 least one of the agents above. Without dsh-tui, set the default: `[worker]` `agent = "codex"`.
 
 For dsh-tui workers, also install the [worker plugin](https://github.com/junhewk/dsh-orchmcp), so that orchmcp answers
@@ -117,7 +117,7 @@ their questions and reads their results directly. (Without it you need `zstd`.)
 dsh plugin --profile dsh-tui add github:junhewk/dsh-orchmcp
 ```
 
-- **Check or repeat the setup:** `orchmcp setup`. Herdr only shows its output when it fails. Run it again after installing another agent; it adds what is missing and leaves existing settings alone.
+- **Check or repeat the setup:** `orchmcp setup`, or `~/.local/bin/orchmcp setup` if that folder isn't on your PATH, as on a new Mac. Herdr only shows its output when it fails. Run it again after installing another agent; it adds what is missing and leaves existing settings alone.
 - **Update:** `herdr plugin update orchmcp`
 - **Remove:** `herdr plugin uninstall orchmcp`, then `claude mcp remove orchmcp -s user`, `codex mcp remove orchmcp` and `rm ~/.local/bin/orchmcp`
 - **From a checkout:** `bin/orchmcp setup && herdr plugin link .` A dsh-orchmcp checkout next to it is used if the plugin isn't installed in dsh-tui.
@@ -153,6 +153,7 @@ orchmcp/context.py   conversation digest, git diff, worktrees
 orchmcp/herdr.py     herdr CLI wrapper
 orchmcp/cli.py       orchmcp mcp | setup | status | watch
 orchmcp/setup.py     what `herdr plugin install` runs: the link, Claude Code, Codex
+orchmcp/_vendor/     tomli (MIT), to read TOML on Python 3.9 and 3.10
 bin/orchmcp          launcher (symlink it into ~/.local/bin)
 herdr-plugin.toml    herdr plugin: the job-list pane
 ```

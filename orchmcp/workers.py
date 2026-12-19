@@ -23,11 +23,11 @@ import shlex
 import shutil
 import sqlite3
 import time
-import tomllib
 from contextlib import closing
 from pathlib import Path
 
 from . import context
+from .compat import tomllib
 from .dsh import Turn, _json, _touched
 from .herdr import Herdr, HerdrError
 

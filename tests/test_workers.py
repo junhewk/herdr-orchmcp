@@ -457,6 +457,14 @@ class Common(Agents):
                 self.m.delegate("x", **kw)
         self.assertEqual((self.m.jobs, self.h.calls), ({}, []))
 
+    def test_default_agent_that_is_not_installed(self):
+        with mock.patch.object(workers, "available", lambda cfg: ["claude", "codex"]):
+            with self.assertRaisesRegex(JobError, "dsh, the default.*claude, codex"):
+                self.m.delegate("x")
+            self.assertEqual(self.m.delegate("x", agent="claude")["status"], "starting")  # named: try it, PATHs differ
+        with mock.patch.object(workers, "available", lambda cfg: []):
+            self.assertEqual(self.m.delegate("x")["status"], "starting")
+
     def test_config_adds_agents_and_roles(self):
         p = self.dir / "c.toml"
         p.write_text('[agents.codex]\nmodel = "m"\n[agents.mine]\nkind = "pi"\ncommand = ["my-pi"]\n[roles.tester]\ninstructions = "Test."\n')

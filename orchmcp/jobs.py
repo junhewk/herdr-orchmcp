@@ -456,6 +456,9 @@ class Manager:
         name = (agent or r.get("agent") or self.cfg["worker"]["agent"]).strip().lower()
         name = workers.ALIASES.get(name, name)
         worker = self._worker({"agent": name})
+        if not agent and name not in (here := workers.available(self.cfg)) and here:
+            raise JobError(f"{name}, the default for this, is not installed here; name one with `agent`: {', '.join(here)}"
+                           " (the user can set another default in ~/.config/orchmcp/config.toml: [worker] agent)")
         own = not agent or name == workers.ALIASES.get(r.get("agent") or "", r.get("agent"))  # a role's model is for its agent
         out = {"agent": name, "role": role, "read_only": bool(r.get("read_only"))}
         for what, given in (("model", model), ("effort", effort)):

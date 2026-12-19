@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import copy
 import os
-import tomllib
 from pathlib import Path
+
+from .compat import tomllib
 
 DEFAULTS: dict = {
     "worker": {

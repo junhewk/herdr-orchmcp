@@ -7,14 +7,14 @@ import socket
 import sys
 import tempfile
 import threading
-import tomllib
 import unittest
 from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from orchmcp import context, dsh, mcp, plugin, setup  # noqa: E402
+from orchmcp import context, dsh, mcp, plugin, setup, workers  # noqa: E402
+from orchmcp.compat import tomllib  # noqa: E402
 from orchmcp.config import load_config  # noqa: E402
 from orchmcp.herdr import HerdrError  # noqa: E402
 from orchmcp.jobs import DshAdapter, JobError, Manager, Parent  # noqa: E402
@@ -178,6 +178,9 @@ class Base(unittest.TestCase):
         self.cfg = load_config(self.dir / "none.toml")
         self.cfg["context"]["share_conversation"] = False
         self.cfg["worker"]["plugin"] = ""  # not whatever is checked out next to this repo
+        p = mock.patch.object(workers, "available", lambda cfg: ["dsh", "codex"])  # not this machine's
+        p.start()
+        self.addCleanup(p.stop)
         self.parent = Parent(pane="w1:p1", workspace="w1", session_id="sess-1", cwd=str(self.cwd), agent="Claude Code")
         self.m = self.make()
 

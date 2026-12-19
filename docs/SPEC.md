@@ -106,4 +106,5 @@ registration or a file of that name that isn't ours stays as it is.
 - Install: the real `herdr plugin install`, `update` and `dsh plugin add` in empty homes, then a live worker on the installed plugin.
 - v0.5, per agent (Claude Code, Codex, pi, OpenCode, Hermes, report file): task, follow-up, question, answer, cancel, continue. Reviewers of four agents could not write. An OpenCode planner, pi worker and Codex reviewer ran in a row through `after`.
 - v0.5: a Claude Code reviewer, started through orchmcp, reviewed the change itself; its ten findings are fixed and tested.
-- 75 unit tests: `python3 -m unittest tests.test_jobs tests.test_workers`.
+- v0.5.1: the same on Python 3.9, which macOS ships.
+- 76 unit tests: `python3 -m unittest tests.test_jobs tests.test_workers`.
