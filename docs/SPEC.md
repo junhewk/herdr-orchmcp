@@ -41,8 +41,9 @@ also end `failed` (start timeout, pane closed, worker exited, dependency failed)
 
 ## The worker plugin
 
-With a dsh-orchmcp checkout (`worker.plugin`), a worker starts as `dsh-tui --patch
-~/.local/state/orchmcp/dsh-orchmcp.yml -- …` with `ORCHMCP_SOCKET` set to a path of its own. `reply`
+If dsh-orchmcp is installed in the dsh-tui profile, dsh-tui loads it by itself. Otherwise, with a checkout
+(`worker.plugin`), a worker starts as `dsh-tui --patch ~/.local/state/orchmcp/dsh-orchmcp.yml -- …`. Either
+way the worker gets `ORCHMCP_SOCKET`, a path of its own, without which the plugin does nothing. `reply`
 sends the answer there, and the monitor reads the session's events from it, each time only what is
 new. The protocol is in the plugin's README.
 
@@ -54,6 +55,13 @@ Answers:
 - **Plugin unreachable, or it can't help** (no socket, other protocol version, `unsupported`): type the answer into the dialog.
 - **Plugin refuses, or doesn't reply:** never type, because the dialog may be gone and the keys would land elsewhere. If the log shows an answer, report that one; otherwise `reply` fails and the question stays.
 - The socket file is deleted when the pane closes: that kills dsh before the plugin can do it.
+
+## Install
+
+`herdr plugin install` runs `orchmcp setup` as its build step. Herdr builds every update in a new
+directory and later deletes the old one, so the agents are registered with `~/.local/bin/orchmcp`, a
+link that setup moves. Setup adds what is missing and changes nothing else: an existing `orchmcp`
+registration or a file of that name that isn't ours stays as it is.
 
 ## Monitor (every 1.5 s, while any job is open)
 
@@ -72,4 +80,5 @@ Answers:
 - Scripted MCP client: parallel jobs, `after` handoff of a report into the next brief, a follow-up turn in the same session, `result part=turn`, and two questions in one dialog (an option and free text) recorded correctly.
 - v0.3: the same with the plugin: a multi-select answer recorded as options, and a late `reply` after a hand answer reported as such.
 - v0.4: a job run from the plugin's events alone folds to the same turns as the log; a `codex exec` session delegates, and the worker answers from the conversation digest.
-- 46 unit tests: `python3 -m unittest tests.test_jobs`.
+- Install: the real `herdr plugin install`, `update` and `dsh plugin add` in empty homes, then a live worker on the installed plugin.
+- 52 unit tests: `python3 -m unittest tests.test_jobs`.

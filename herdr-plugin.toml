@@ -6,7 +6,11 @@ description = "Local dsh-tui workers in visible herdr panes, delegated from Clau
 platforms = ["linux", "macos"]
 
 # The MCP server (`orchmcp mcp`, started by the requesting agent) does all the work.
-# The plugin only adds a live job list.
+# Installing the plugin links it into ~/.local/bin and registers it with Claude Code and Codex
+# (orchmcp/setup.py); the plugin itself only adds a live job list.
+[[build]]
+command = ["python3", "bin/orchmcp", "setup"]
+
 [[panes]]
 id = "watch"
 title = "orchmcp"

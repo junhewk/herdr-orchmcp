@@ -7,13 +7,14 @@ import socket
 import sys
 import tempfile
 import threading
+import tomllib
 import unittest
 from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from orchmcp import context, dsh, mcp, plugin  # noqa: E402
+from orchmcp import context, dsh, mcp, plugin, setup  # noqa: E402
 from orchmcp.config import load_config  # noqa: E402
 from orchmcp.herdr import HerdrError  # noqa: E402
 from orchmcp.jobs import DshAdapter, JobError, Manager, Parent  # noqa: E402
@@ -434,6 +435,10 @@ class Plugin(Base):
         self.entry.parent.mkdir()
         self.entry.write_text("")
         self.cfg["worker"]["plugin"] = str(self.entry.parent)
+        self.profile = self.dir / "profile.json"
+        p = mock.patch.object(plugin, "PROFILE", self.profile)  # not this machine's
+        p.start()
+        self.addCleanup(p.stop)
 
     def serve(self, path, reply):
         """One connection per `reply` — a line, or one per connection in order; records what was asked."""
@@ -486,6 +491,22 @@ class Plugin(Base):
             self.assertTrue(run.startswith(f"{command[0]} -- "), run)
             self.assertIsNone(self.m.jobs[jid]["answer_socket"])
             self.m.close([jid])
+
+    def test_plugin_installed_in_dsh_tui_needs_no_overlay(self):
+        self.profile.write_text(json.dumps({"dsh": {"profile": {"bundles": ["@deepseek-ai/dsh-base", "dsh-orchmcp"]}}}))
+        jid, _ = self.run_job()
+        run = [c for c in self.h.calls if c[0] == "run"][-1][2]
+        self.assertTrue(run.startswith("dsh-tui -- "), run)
+        self.assertEqual(self.h.env["ORCHMCP_SOCKET"], self.m.jobs[jid]["answer_socket"])
+        self.m.close([jid])
+        self.cfg["worker"]["plugin"] = ""  # off means off
+        jid, _ = self.run_job()
+        self.assertIsNone(self.m.jobs[jid]["answer_socket"])
+
+    def test_profile_without_the_plugin(self):
+        for text in ("{}", "not json", '{"dsh": {"profile": {"bundles": ["other"]}}}', '{"dsh": null}'):
+            self.profile.write_text(text)
+            self.assertFalse(plugin.installed(), text)
 
     def test_overlay_goes_before_other_options(self):
         o = Path("/o.yml")
@@ -596,6 +617,88 @@ class Plugin(Base):
         want = self.m.jobs[jid]["answer_socket"]
         self.assertTrue(want)
         self.assertEqual(set(self.a.socks), {want})
+
+
+class Setup(unittest.TestCase):
+    """A fake home, with `claude` and `codex` as small scripts on a PATH of their own."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.bin = self.home / "bin"
+        self.bin.mkdir()
+        self.link = self.home / ".local/bin/orchmcp"
+        self.codex = self.home / ".codex/config.toml"
+        p = mock.patch.dict(os.environ, {"HOME": str(self.home), "PATH": str(self.bin)})
+        p.start()
+        self.addCleanup(p.stop)
+        os.environ.pop("CODEX_HOME", None)
+
+    def tool(self, name, body="exit 0"):
+        f = self.bin / name
+        f.write_text(f"#!/bin/sh\n{body}\n")
+        f.chmod(0o755)
+
+    def claude(self):
+        reg = self.home / "registered"
+        self.tool("claude", f'if [ "$2" = get ]; then read -r l < {reg} && echo "$l"; else echo "$@" > {reg}; fi 2>/dev/null')
+        return reg
+
+    def run_setup(self):
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out):
+            return setup.main(), out.getvalue()
+
+    def test_first_run_registers_both_and_a_second_changes_nothing(self):
+        reg = self.claude()
+        self.tool("codex")
+        self.codex.parent.mkdir()
+        self.codex.write_text('model = "x"\n[projects."/p"]\ntrust_level = "trusted"')
+        self.codex.chmod(0o600)
+        code, out = self.run_setup()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.link.resolve(), setup.LAUNCHER)
+        self.assertEqual(reg.read_text().strip(), f"mcp add --scope user orchmcp -- {self.link} mcp")
+        cfg = tomllib.loads(self.codex.read_text())
+        self.assertEqual(cfg["projects"], {"/p": {"trust_level": "trusted"}})
+        self.assertEqual(cfg["mcp_servers"]["orchmcp"], {
+            "command": str(self.link), "args": ["mcp"], "tool_timeout_sec": 1860,
+            "env_vars": ["HERDR_PANE_ID", "HERDR_WORKSPACE_ID", "HERDR_SOCKET_PATH"]})
+        self.assertEqual(self.codex.stat().st_mode & 0o777, 0o600)
+        before = self.codex.read_text()
+        code, out = self.run_setup()
+        self.assertEqual((code, out.count("already registered"), self.codex.read_text()), (0, 2, before))
+
+    def test_missing_agents_are_skipped(self):
+        code, out = self.run_setup()
+        self.assertEqual(code, 0)
+        for s in ("Claude Code not found", "Codex not found", "dsh-tui is not on your PATH"):
+            self.assertIn(s, out)
+        self.assertFalse(self.codex.exists())
+
+    def test_link_moves_from_an_older_install_but_never_replaces_a_strangers_file(self):
+        self.link.parent.mkdir(parents=True)
+        self.link.symlink_to(self.home / "old/bin/orchmcp")  # dangling: herdr removed the old install
+        code, out = self.run_setup()
+        self.assertEqual((code, self.link.resolve()), (0, setup.LAUNCHER))
+        self.assertIn("was ", out)
+        self.link.unlink()
+        self.link.write_text("mine")
+        code, out = self.run_setup()
+        self.assertEqual((code, self.link.read_text()), (1, "mine"))
+
+    def test_existing_registrations_are_left_alone(self):
+        self.tool("claude", "echo 'Command: /opt/other'")
+        self.tool("codex")
+        self.codex.parent.mkdir()
+        for text, want in (('[mcp_servers.orchmcp]\ncommand = "x"\n', "lack HERDR_PANE_ID"),
+                           ("not = [toml", "could not edit"), ("mcp_servers = {}\n", "could not edit")):
+            self.codex.write_text(text)
+            code, out = self.run_setup()
+            self.assertEqual((code, self.codex.read_text()), (0, text))
+            self.assertIn(want, out)
+            self.assertIn("another orchmcp server", out)
 
 
 class Wake(Base):

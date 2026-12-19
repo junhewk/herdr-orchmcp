@@ -57,24 +57,28 @@ The optional plugin gives each worker a socket of its own for the two things dsh
 
 ## Install
 
-Requires Python 3.11+, herdr 0.9.5+, dsh-tui, and `zstd` on PATH.
+```sh
+herdr plugin install junhewk/herdr-orchmcp
+```
+
+This links `orchmcp` into `~/.local/bin` and registers it with Claude Code and Codex, whichever you
+have. Start your agent in a herdr pane and it has the tools. You need Python 3.11+, herdr 0.9.5+ and
+dsh-tui, plus `zstd` if you skip the next step.
+
+Recommended: the [worker plugin](https://github.com/junhewk/dsh-orchmcp), so that orchmcp answers
+workers' questions and reads their results directly.
 
 ```sh
-ln -s "$PWD/bin/orchmcp" ~/.local/bin/orchmcp
-claude mcp add --scope user orchmcp -- ~/.local/bin/orchmcp mcp     # Claude Code
-codex mcp add orchmcp -- ~/.local/bin/orchmcp mcp                    # Codex
-herdr plugin link "$PWD"                                         # optional: job list pane
-git clone https://github.com/junhewk/dsh-orchmcp.git ../dsh-orchmcp   # optional: the worker plugin
+dsh plugin --profile dsh-tui add github:junhewk/dsh-orchmcp
 ```
 
-Codex gives MCP servers a trimmed environment and its own time limit, so also add these two lines under
-`[mcp_servers.orchmcp]` in `~/.codex/config.toml`:
+- **Check or repeat the setup:** `orchmcp setup`. Herdr only shows its output when it fails. Run it again after installing another agent; it adds what is missing and leaves existing settings alone.
+- **Update:** `herdr plugin update orchmcp`
+- **Remove:** `herdr plugin uninstall orchmcp`, then `claude mcp remove orchmcp -s user`, `codex mcp remove orchmcp` and `rm ~/.local/bin/orchmcp`
+- **From a checkout:** `bin/orchmcp setup && herdr plugin link .` A dsh-orchmcp checkout next to it is used if the plugin isn't installed in dsh-tui.
 
-```toml
-# how to reach herdr, where to open panes, and which pane to wake
-env_vars = ["HERDR_PANE_ID", "HERDR_WORKSPACE_ID", "HERDR_SOCKET_PATH"]
-tool_timeout_sec = 1860   # `wait` can block for up to 30 minutes
-```
+Codex hides most of the environment from MCP servers and limits how long a call may take, so its
+entry in `~/.codex/config.toml` also lists the herdr variables and a 31-minute limit for `wait`.
 
 Run your agent inside herdr, so that `HERDR_PANE_ID` is set and orchmcp can open panes next to it
 and wake it. `orchmcp status` lists every session's jobs. `orchmcp watch` (or the herdr action
@@ -100,7 +104,8 @@ orchmcp/dsh.py       dsh-tui adapter: inject socket, session log, question keys
 orchmcp/plugin.py    dsh-orchmcp client: load the plugin into workers, answers and events over its socket
 orchmcp/context.py   conversation digest, git diff, worktrees
 orchmcp/herdr.py     herdr CLI wrapper
-orchmcp/cli.py       orchmcp mcp | status | watch
+orchmcp/cli.py       orchmcp mcp | setup | status | watch
+orchmcp/setup.py     what `herdr plugin install` runs: the link, Claude Code, Codex
 bin/orchmcp          launcher (symlink it into ~/.local/bin)
 herdr-plugin.toml    herdr plugin: the job-list pane
 ```

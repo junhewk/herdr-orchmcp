@@ -59,6 +59,7 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--version", action="version", version=f"orchmcp {__version__}")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("mcp", help="run the MCP server on stdio (what Claude Code / Codex start)")
+    sub.add_parser("setup", help="link orchmcp into ~/.local/bin and register it with Claude Code and Codex")
     st = sub.add_parser("status", help="jobs of every requester session")
     st.add_argument("--all", action="store_true", help="include sessions whose jobs are all closed")
     st.add_argument("--json", action="store_true")
@@ -69,6 +70,9 @@ def main(argv: list[str] | None = None) -> None:
     if args.cmd == "mcp":
         from .mcp import main as serve
         serve()
+    elif args.cmd == "setup":
+        from .setup import main as setup
+        sys.exit(setup())
     elif args.cmd == "status":
         s = load_sessions(args.all)
         print(json.dumps(s, indent=1) if args.json else render(s))

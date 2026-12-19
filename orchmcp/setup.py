@@ -1,0 +1,119 @@
+"""`orchmcp setup`: what `herdr plugin install` runs after it has fetched this repo.
+
+Puts a link to the launcher in ~/.local/bin and registers the MCP server, through that link, with
+the agents that are installed. Herdr puts every update in a new directory, so nothing may point at
+the checkout itself. Safe to run again: it only adds what is missing, and moves the link.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import tomllib
+from pathlib import Path
+
+from . import plugin
+
+LAUNCHER = Path(__file__).resolve().parents[1] / "bin" / "orchmcp"
+DSH_PLUGIN = "dsh plugin --profile dsh-tui add github:junhewk/dsh-orchmcp"
+
+# Codex hides the environment from MCP servers and limits each call, so both are spelled out:
+# how to reach herdr, where to open panes, which pane to wake, and that `wait` may take 30 minutes.
+CODEX_VARS = ["HERDR_PANE_ID", "HERDR_WORKSPACE_ID", "HERDR_SOCKET_PATH"]
+CODEX_TIMEOUT_S = 1860
+
+
+def main() -> int:
+    link = Path.home() / ".local" / "bin" / "orchmcp"
+    try:
+        say(put_link(link))
+    except OSError as e:
+        say(f"could not create {link}: {e}")
+        return 1
+    say(register_claude(link))
+    say(register_codex(link))
+    for tool, why in (("dsh-tui", "the workers run in it"), ("herdr", "workers get their panes from it")):
+        if not shutil.which(tool):
+            say(f"{tool} is not on your PATH; {why}")
+    if not plugin.installed() and not plugin.find("auto"):
+        say(f"optional, to answer workers' questions without typing: {DSH_PLUGIN}")
+    say("done. Start Claude Code or Codex in a herdr pane to use it")
+    return 0
+
+
+def say(text: str) -> None:
+    print(f"orchmcp: {text}", flush=True)
+
+
+def put_link(link: Path) -> str:
+    if link.is_symlink():
+        old = os.readlink(link)
+        if link.resolve() == LAUNCHER:
+            return f"{link} is in place"
+        if os.path.basename(old) != "orchmcp":
+            raise FileExistsError(f"it already links to {old}")
+    elif link.exists():
+        raise FileExistsError("a file that isn't ours is already there")
+    else:
+        old = None
+    link.parent.mkdir(parents=True, exist_ok=True)
+    tmp = link.with_name(f".orchmcp.{os.getpid()}")
+    tmp.symlink_to(LAUNCHER)
+    os.replace(tmp, link)
+    return f"linked {link}" + (f" (was {old})" if old else "")
+
+
+def register_claude(link: Path) -> str:
+    if not shutil.which("claude"):
+        return "Claude Code not found, skipped; run `orchmcp setup` again once it is installed"
+    known = _run("claude", "mcp", "get", "orchmcp")
+    if known.returncode == 0:
+        if str(link) in known.stdout:
+            return "Claude Code: already registered"
+        return "Claude Code: has another orchmcp server, left as it is (see `claude mcp get orchmcp`)"
+    added = _run("claude", "mcp", "add", "--scope", "user", "orchmcp", "--", str(link), "mcp")
+    if added.returncode:
+        return f"Claude Code: could not register: {(added.stderr or added.stdout).strip()[:300]}"
+    return "Claude Code: registered for all your projects"
+
+
+def register_codex(link: Path) -> str:
+    if not shutil.which("codex"):
+        return "Codex not found, skipped; run `orchmcp setup` again once it is installed"
+    path = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "config.toml"
+    try:
+        path = path.resolve()  # write through a symlinked dotfile, not over it
+        text = path.read_text() if path.exists() else ""
+        server = (tomllib.loads(text).get("mcp_servers") or {}).get("orchmcp")
+        if server is not None:
+            missing = [v for v in CODEX_VARS if v not in (server.get("env_vars") or [])]
+            if missing:
+                return f"Codex: already registered, but its env_vars in {path} lack {', '.join(missing)}"
+            return "Codex: already registered"
+        new = text.rstrip("\n") + ("\n\n" if text.strip() else "") + codex_section(link)
+        tomllib.loads(new)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f"{path.name}.orchmcp-{os.getpid()}")
+        tmp.touch(mode=0o600)
+        tmp.write_text(new)
+        if path.exists():
+            shutil.copymode(path, tmp)
+        os.replace(tmp, path)
+    except (OSError, ValueError, AttributeError) as e:
+        return f"Codex: could not edit {path}: {e}. Add this to it:\n{codex_section(link)}"
+    return f"Codex: registered in {path}"
+
+
+def codex_section(link: Path) -> str:
+    q = json.dumps
+    return (f"[mcp_servers.orchmcp]\ncommand = {q(str(link))}\nargs = [\"mcp\"]\n"
+            f"env_vars = {q(CODEX_VARS)}\ntool_timeout_sec = {CODEX_TIMEOUT_S}\n")
+
+
+def _run(*args: str) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(args, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return subprocess.CompletedProcess(args, 1, "", str(e))

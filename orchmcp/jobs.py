@@ -380,15 +380,18 @@ class Manager:
 
     def _with_plugin(self, job: dict, command: list[str]) -> tuple[list[str], dict]:
         """Load dsh-orchmcp into this worker, if there is one, and give it a socket to answer on."""
-        entry = plugin.find(self.cfg["worker"]["plugin"])
-        overlay = self.state_dir / "dsh-orchmcp.yml"
-        patched = plugin.with_overlay(command, overlay) if entry else None
-        if not patched:
-            return command, {}
-        plugin.write_overlay(overlay, entry)
+        setting = self.cfg["worker"]["plugin"]
+        if not (setting and plugin.installed()):
+            entry = plugin.find(setting)
+            overlay = self.state_dir / "dsh-orchmcp.yml"
+            patched = plugin.with_overlay(command, overlay) if entry else None
+            if not patched:
+                return command, {}
+            plugin.write_overlay(overlay, entry)
+            command = patched
         sock = plugin.new_socket(self.state_dir / "sockets" / f"{self.tag}-{job['id']}.sock")
         job["answer_socket"] = str(sock)
-        return patched, {plugin.SOCKET_ENV: str(sock)}
+        return command, {plugin.SOCKET_ENV: str(sock)}
 
     def _refresh(self, job: dict, agents: dict) -> bool:
         st = job["status"]

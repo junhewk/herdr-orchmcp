@@ -1,8 +1,9 @@
 """The companion dsh plugin (dsh-orchmcp): answer a worker's questions and follow its
 turns over a socket.
 
-Optional. When a checkout is found, workers start with `dsh-tui --patch <overlay>`, which
-loads the plugin for that worker only. Each worker gets its own socket path in
+Optional. Installed in the dsh-tui profile, it is loaded by every dsh-tui but only acts in our
+workers. Otherwise, when a checkout is found, workers start with `dsh-tui --patch <overlay>`,
+which loads it for that worker only. Either way each worker gets its own socket path in
 ORCHMCP_SOCKET. Without the plugin, answers are typed into the dialog (dsh.answer_keys).
 """
 
@@ -17,6 +18,7 @@ PROTOCOL = 1
 SOCKET_ENV = "ORCHMCP_SOCKET"
 LAUNCHERS = {"dsh-tui", "dst"}
 SIBLING = Path(__file__).resolve().parents[2] / "dsh-orchmcp"
+PROFILE = Path(os.environ.get("DSH_HOME") or Path.home() / ".dsh") / "profiles" / "dsh-tui" / "package.json"
 
 
 class Unavailable(Exception):
@@ -29,6 +31,14 @@ class NoSession(Unavailable):
 
 class Refused(Exception):
     """The plugin did not take the answer, or may have: typing it could land somewhere else."""
+
+
+def installed() -> bool:
+    """Whether dsh-tui loads the plugin by itself; an overlay would then load it twice."""
+    try:
+        return "dsh-orchmcp" in json.loads(PROFILE.read_text())["dsh"]["profile"]["bundles"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
 
 
 def find(setting: str) -> Path | None:
