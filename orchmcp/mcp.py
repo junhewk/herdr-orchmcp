@@ -2,29 +2,34 @@
 
 from __future__ import annotations
 
+import copy
 import json
+import os
 import sys
 import threading
 import traceback
 
-from . import __version__
+from . import __version__, workers
 from .jobs import JobError, Manager, _log
 
 PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 
 INSTRUCTIONS = """\
-orchmcp runs local worker agents (dsh-tui on a local model) in visible herdr panes next to you.
-Workers cost you no tokens: they read files, run commands and edit code themselves, and you
-get back only their final report. Use them for self-contained tasks that can run while you do
-something else, or in parallel with each other. Loop: delegate (several in one turn run in
-parallel) -> wait -> read the reports -> reply for revisions or answers -> close when done.
-If you end your turn while workers run, orchmcp prompts you when results are ready."""
+orchmcp runs other coding agents in visible herdr panes next to you, as workers, planners or reviewers:
+dsh (dsh-tui on a local model) by default, or Codex, Claude Code, pi, OpenCode, Hermes and others.
+They read files, run commands and edit code themselves, and you get back only their final report, so
+they save your context; all but local models use the user's own plan or API key for that agent. Use
+them for self-contained tasks that can run while you do something else, or in parallel with each
+other. Loop: delegate (several in one turn run in parallel) -> wait -> read the reports -> reply for
+revisions or answers -> close when done. For bigger work: a planner first, workers for its steps, then
+a reviewer with `after` set to the workers. If you end your turn while workers run, orchmcp prompts
+you when results are ready."""
 
 TOOLS = [
     {
         "name": "delegate",
         "description": (
-            "Start a task on a local worker agent in a new visible herdr pane, and return at once with a handle "
+            "Start a task on another agent in a new visible herdr pane, and return at once with a handle "
             "(w1, w2, ...). The worker starts with nothing but what this call gives it: the task, your context notes, "
             "file paths, by default a digest of your recent conversation, and the final reports of jobs named in "
             "`after` (handed over directly, so don't relay them yourself). Don't paste file contents; list paths in "
@@ -42,8 +47,12 @@ TOOLS = [
                 "cwd": {"type": "string", "description": "Working directory. Default: your project directory."},
                 "isolate": {"type": "boolean", "description": "Run in a separate git worktree on branch orchmcp/<session>/<handle>; you merge it afterwards."},
                 "diff": {"type": "string", "description": "Include `git diff <ref>` of the working tree in the brief, e.g. \"HEAD\"."},
-                "share_conversation": {"type": "boolean", "description": "Include a digest of your recent conversation with the user (default true)."},
+                "share_conversation": {"type": "boolean", "description": "Include a digest of your recent conversation with the user (default true; false for reviewers, so they judge for themselves)."},
                 "name": {"type": "string", "description": "Short label for status lists."},
+                "agent": {"type": "string", "description": "Which agent does it. Name one only when the user or the task calls for it."},
+                "role": {"type": "string", "description": "worker (default): does the task. planner: changes nothing, returns steps ready to delegate. reviewer: changes nothing, returns findings and a verdict."},
+                "model": {"type": "string", "description": "Model, in the agent's own naming. Default: the agent's own setting. Not for dsh."},
+                "effort": {"type": "string", "description": "Reasoning effort, e.g. high or max, for agents that have it."},
             },
             "required": ["task"],
         },
@@ -54,7 +63,10 @@ TOOLS = [
             "Block until delegated jobs finish or ask a question, and return them: status, the worker's exact final "
             "message, files it changed, model, time. With no handles it waits on all open jobs and returns as soon "
             "as any is ready (all=true: when every one is). On timeout it returns the jobs still running; call it "
-            "again to keep waiting. A job with status `question` is paused until you answer it with reply."
+            "again to keep waiting. A job with status `question` is paused until you answer it with reply. "
+            "`blocked` means the agent shows a prompt in its pane that is the user's to answer (folder trust, a permission): "
+            "tell the user which pane, and wait again. `failed` with a final message means the worker gave up; reply can "
+            "tell it how to go on."
         ),
         "inputSchema": {
             "type": "object",
@@ -106,7 +118,7 @@ TOOLS = [
     },
     {
         "name": "cancel",
-        "description": "Interrupt a job's current turn (or drop it if it hasn't started). The pane stays; reply continues it.",
+        "description": "Interrupt a job's current turn (or drop it if it hasn't started). The pane stays; reply continues it. A job whose agent is still starting is closed.",
         "inputSchema": {"type": "object", "properties": {"handle": {"type": "string"}}, "required": ["handle"]},
     },
     {
@@ -120,12 +132,24 @@ TOOLS = [
 ]
 
 
+def tools(m: Manager) -> list[dict]:
+    """TOOLS, with the agents this machine has and the user's roles filled in."""
+    out = copy.deepcopy(TOOLS)
+    p = out[0]["inputSchema"]["properties"]
+    p["agent"]["description"] += (f" Installed here: {', '.join(workers.available(m.cfg)) or 'none found'}; default"
+                                  f" {m.cfg['worker']['agent']}. Other agents herdr can start (agy, cursor, copilot, ...) work too.")
+    own = [r for r in m.cfg["roles"] if r not in ("worker", "planner", "reviewer")]
+    if own:
+        p["role"]["description"] += f" Also: {', '.join(own)}."
+    return out
+
+
 # -- formatting: short plain text, because every byte here is a requester token --------
 
 
 def fmt_job(v: dict) -> str:
     head = f"{v['id']} {v['status']}"
-    meta = []
+    meta = [" ".join(x for x in (v.get("agent"), v.get("role")) if x)] if v.get("agent") else []
     if v.get("name"):
         meta.append(v["name"])
     if "turn" in v:
@@ -151,6 +175,8 @@ def fmt_job(v: dict) -> str:
                 d = f" - {o['description']}" if o.get("description") else ""
                 lines.append(f"  {k}. {o.get('label', '')}{d}")
         lines.append("Answer with reply (an option label or number, or free text).")
+    if v.get("screen"):
+        lines += [f"The user has to answer this prompt in pane {v.get('pane')}:", v["screen"]]
     if "final" in v:
         lines += ["--- final message ---", v["final"]]
     if "recorded_answer" in v:
@@ -161,7 +187,8 @@ def fmt_job(v: dict) -> str:
 def call_tool(m: Manager, name: str, a: dict) -> str:
     if name == "delegate":
         v = m.delegate(a.get("task", ""), a.get("context", ""), a.get("files"), a.get("after"), a.get("cwd"),
-                       bool(a.get("isolate")), a.get("diff"), a.get("share_conversation"), a.get("name"))
+                       bool(a.get("isolate")), a.get("diff"), a.get("share_conversation"), a.get("name"),
+                       a.get("agent"), a.get("role"), a.get("model"), a.get("effort"))
         return fmt_job(v) + "\nCollect with wait."
     if name == "wait":
         t = min(float(a.get("timeout_s") or 240), 1800)
@@ -199,8 +226,9 @@ def call_tool(m: Manager, name: str, a: dict) -> str:
 
 
 class Server:
-    def __init__(self, manager: Manager, inp=None, out=None):
+    def __init__(self, manager: Manager, inp=None, out=None, inside_worker: bool = False):
         self.m = manager
+        self.inside_worker = inside_worker  # a worker must not start workers of its own
         self.inp = inp or sys.stdin
         self.out = out or sys.stdout
         self.out_lock = threading.Lock()
@@ -231,10 +259,12 @@ class Server:
                 "protocolVersion": want if want in PROTOCOLS else PROTOCOLS[0],
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": "orchmcp", "version": __version__},
-                "instructions": INSTRUCTIONS,
+                "instructions": "Not available inside an orchmcp worker." if self.inside_worker else INSTRUCTIONS,
             })
         elif method == "tools/list":
-            self.reply(mid, {"tools": TOOLS})
+            self.reply(mid, {"tools": [] if self.inside_worker else tools(self.m)})
+        elif method == "tools/call" and self.inside_worker:
+            self.reply(mid, {"content": [{"type": "text", "text": "orchmcp is off inside its own workers"}], "isError": True})
         elif method == "tools/call":
             threading.Thread(target=self._call, args=(mid, params), daemon=True).start()
         elif method == "ping":
@@ -262,7 +292,8 @@ class Server:
 
     def serve(self) -> None:
         stop = threading.Event()
-        threading.Thread(target=self.m.run_monitor, args=(stop,), daemon=True).start()
+        if not self.inside_worker:
+            threading.Thread(target=self.m.run_monitor, args=(stop,), daemon=True).start()
         try:
             for line in self.inp:
                 line = line.strip()
@@ -282,4 +313,4 @@ class Server:
 def main() -> None:
     m = Manager()
     _log(f"mcp start: parent={m.parent.__dict__} jobs={len(m.jobs)}")
-    Server(m).serve()
+    Server(m, inside_worker=bool(os.environ.get("ORCHMCP_JOB"))).serve()

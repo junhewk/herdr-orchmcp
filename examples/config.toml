@@ -1,11 +1,23 @@
 # ~/.config/orchmcp/config.toml — every key is optional; these are the defaults.
 
 [worker]
-command = ["dsh-tui"]     # orchmcp appends `-- <brief>`
+agent = "dsh"             # who takes a delegate that names no agent: dsh, codex, claude, pi, opencode, hermes, agy, ...
+command = ["dsh-tui"]     # dsh-tui's command; orchmcp appends `-- <brief>`
 plugin = "auto"           # dsh-orchmcp if installed in dsh-tui, or a checkout next to this repo; or its path; "" = off
 max_live = 4              # worker panes open at once; more delegates queue
 per_tab = 4               # panes per `orchmcp` tab (2x2), then another tab
-start_timeout_s = 90      # fail a job whose dsh session hasn't appeared by then
+start_timeout_s = 90      # fail a job whose session hasn't appeared by then
+
+# [agents.codex]          # any of: command, args, read_only_args, model, effort, data_dir, record = false (report by file)
+# model = "gpt-6.2-sol"
+# effort = "max"
+
+# [agents.fast]           # an agent of your own; `kind` says which agent it really is
+# kind = "opencode"
+# model = "local/qwen4-35b-a3b"
+
+# [roles.reviewer]        # worker, planner, reviewer, or a role of your own
+# agent = "codex"         # also: model, effort, read_only, share_conversation, instructions
 
 [context]
 share_conversation = true # give workers a digest of the requester's recent conversation

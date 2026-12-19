@@ -1,29 +1,74 @@
 # orchmcp
 
-Local worker agents for Claude Code and Codex. Each worker is a real dsh-tui session in a
-visible herdr pane, running a local model. Your main agent hands work out and gets reports back
-through MCP tools. It does that itself, inside its own turn: no CLI to drive, no
-screens to read.
+Lets Claude Code or Codex hand work to other coding agents: Codex, Claude Code, pi, OpenCode, Hermes,
+dsh-tui on a local model, and others. Each one is a real session in a visible herdr pane that you can
+watch or take over. Your main agent does this itself, inside its own turn, through MCP tools: no CLI
+to drive, no screens to read.
 
 ```
-Claude Code / Codex ──MCP──▶ orchmcp mcp ──herdr CLI──▶ worker panes (dsh-tui)
-        ▲                       │  ├─ inject socket ──▶ prompts into the live session
-        └── herdr agent prompt ─┘  └─ session log  ◀── turns, final answers, questions
+Claude Code / Codex ──MCP──▶ orchmcp mcp ──herdr──▶ worker panes (dsh-tui, codex, claude, pi, ...)
+        ▲                       │  └─ session records ◀── turns, final answers, changed files
+        └── herdr agent prompt ─┘
             ("w1 done, call wait")
 ```
+
+Just ask your main agent, for example: *"have Codex plan this, let dsh do the steps, then get a review
+from Claude"*.
 
 ## What the main agent sees
 
 | Tool | Does |
 |---|---|
-| `delegate(task, context?, files?, after?, cwd?, isolate?, diff?, share_conversation?, name?)` | Opens a worker pane, starts it on a brief, and returns a handle (`w1`) at once. Several calls run in parallel. |
-| `wait(handles?, all?, timeout_s?)` | Blocks until jobs finish or ask a question. Returns the worker's exact final message, the files it changed, the model and the time. |
-| `reply(handle, text, answers?)` | Answers a worker's question, or starts a follow-up turn in the same worker session. |
+| `delegate(task, agent?, role?, model?, effort?, context?, files?, after?, cwd?, isolate?, diff?, share_conversation?, name?)` | Opens a pane, starts the agent on a brief, and returns a handle (`w1`) at once. Several calls run in parallel. |
+| `wait(handles?, all?, timeout_s?)` | Blocks until jobs finish, ask a question, or stop at a prompt. Returns the worker's exact final message, the files it changed, the model and the time. |
+| `reply(handle, text, answers?)` | Answers a worker's question, or starts a follow-up turn in the same session. |
 | `status()`, `result(handle, part)`, `cancel(handle)`, `close(handles?)` | List jobs, get the full final message, turn steps or screen, interrupt a turn, close panes. |
 
 If the main agent ends its turn while workers run, orchmcp types
 `[orchmcp] w1 done. Call the orchmcp wait tool to collect.` into its pane once results are ready and
 it is idle. The agent then collects the results without you doing anything.
+
+## Agents
+
+| `agent` | Result comes from | Changed files | `model` / `effort` | Planner and reviewer can't edit because |
+|---|---|---|---|---|
+| `dsh` (default) | dsh-orchmcp plugin, or dsh's log | yes | set in dsh-tui | they are told not to |
+| `codex` | its rollout file | yes | both | read-only sandbox |
+| `claude` | its transcript | yes | both | edit tools are off (shell stays on) |
+| `pi` | its session file | yes | both | edit tools are off (shell stays on) |
+| `opencode` | its database | yes | model | its `plan` agent |
+| `hermes` | its database | yes | both | they are told not to |
+| `agy`, `cursor`, `copilot`, `grok`, or any other [agent herdr can start](https://herdr.dev/docs/agents/) | a report file the agent writes in `.orchmcp/` | no | `agy` only | they are told not to |
+
+The first six were tested live, as was the report-file way, but `agy` itself hasn't been run yet.
+
+- **Cost:** dsh uses your local model. The others use your own plan or API key for that agent.
+- **Permissions:** agents run with your own settings. The exceptions are Claude Code, which gets `--permission-mode auto`, and `agy`, which gets `--mode accept-edits`. Change either in `args`.
+- **Prompts that are yours to answer** (trust this folder, allow this command): the job becomes `blocked` and the main agent tells you which pane. orchmcp never answers them. Codex and Claude Code ask about a folder the first time they run in it.
+- **Workers can't start workers.** orchmcp offers no tools inside its own workers. (Hermes doesn't tell MCP servers that they run inside one, so don't add orchmcp to Hermes.)
+
+## Roles
+
+| `role` | Gets | Returns |
+|---|---|---|
+| `worker` (default) | the task, and permission to change files | a short report |
+| `planner` | no edits | the approach, and steps written so that each can be delegated as it is |
+| `reviewer` | no edits, and not your conversation, so it judges the work for itself | findings with file and line, then `VERDICT: approve` or `VERDICT: changes needed` |
+
+Chain them with `after`: each job gets the final reports of the ones before it. Pick who plays what in
+`~/.config/orchmcp/config.toml`, and add roles of your own the same way:
+
+```toml
+[roles.planner]
+agent = "claude"
+
+[roles.reviewer]
+agent = "codex"
+effort = "high"
+
+[roles.tester]
+instructions = "You are the tester. Write and run tests for the change; don't touch other code."
+```
 
 ## Context sharing and result passing (the token side)
 
@@ -35,9 +80,9 @@ it is idle. The agent then collects the results without you doing anything.
   - by default, a digest of the main agent's recent conversation, taken from its Claude Code or Codex transcript. It holds what was said, with no tool output and no thinking.
 
   The brief becomes the worker's first prompt, so it's visible in the pane.
-- **Back to the main agent:** only the worker's final message, word for word, plus a line of metadata. Long messages are cut (default 4000 chars). `result` has the rest, the turn's steps, or the screen, if the main agent asks.
+- **Back to the main agent:** only the worker's final message, word for word, plus a line of metadata. One that starts with `QUESTION:` comes back as a question, and one that starts with `FAILED:` as a failed job, which also stops the jobs waiting for it. A turn that ends in an error, such as a usage limit, counts as failed too. `reply` can continue either. Long messages are cut (default 4000 chars). `result` has the rest, the turn's steps, or the screen, if the main agent asks.
 
-## How the worker side works
+## How dsh-tui workers work
 
 dsh-tui 0.21 already has nearly everything required (verified live):
 
@@ -62,11 +107,11 @@ herdr plugin install junhewk/herdr-orchmcp
 ```
 
 This links `orchmcp` into `~/.local/bin` and registers it with Claude Code and Codex, whichever you
-have. Start your agent in a herdr pane and it has the tools. You need Python 3.11+, herdr 0.9.5+ and
-dsh-tui, plus `zstd` if you skip the next step.
+have. Start your agent in a herdr pane and it has the tools. You need Python 3.11+, herdr 0.9.5+ and at
+least one of the agents above. Without dsh-tui, set the default: `[worker]` `agent = "codex"`.
 
-Recommended: the [worker plugin](https://github.com/junhewk/dsh-orchmcp), so that orchmcp answers
-workers' questions and reads their results directly.
+For dsh-tui workers, also install the [worker plugin](https://github.com/junhewk/dsh-orchmcp), so that orchmcp answers
+their questions and reads their results directly. (Without it you need `zstd`.)
 
 ```sh
 dsh plugin --profile dsh-tui add github:junhewk/dsh-orchmcp
@@ -93,13 +138,15 @@ back up).
 - **Without dsh-orchmcp, answering a question types into its dialog.** It's a narrow, verified key sequence, but it is still typing, and several options of a multi-select question are recorded as free text.
 - **Slash commands can't be injected.** Every job gets a fresh pane and session instead of `/new`, and follow-ups continue that session.
 - **Waking the main agent submits a prompt to its pane.** If you're typing in that pane at that moment, the two can mix. Set `[wake] enabled = false` to rely on `wait` only.
-- **`files` lists only changes made through dsh's edit tools.** Files changed by shell commands aren't included.
+- **`files` lists only changes made through an agent's edit tools.** Files changed by shell commands aren't included.
+- **Session records are the agents' own formats** and can change with a new version. If one does, set `record = false` under `[agents.<name>]` to have it report through a file instead.
 
 ## Layout
 
 ```
 orchmcp/mcp.py       MCP server: tools, descriptions, compact output
 orchmcp/jobs.py      job lifecycle, panes, briefs, wait, wake, state
+orchmcp/workers.py   Codex, Claude Code, pi, OpenCode, Hermes, and any other herdr agent as workers
 orchmcp/dsh.py       dsh-tui adapter: inject socket, session log, question keys
 orchmcp/plugin.py    dsh-orchmcp client: load the plugin into workers, answers and events over its socket
 orchmcp/context.py   conversation digest, git diff, worktrees
@@ -112,7 +159,7 @@ herdr-plugin.toml    herdr plugin: the job-list pane
 
 The earlier Orca-style coordinator CLI (v0.1, then named orchd) is the first commit in the git history.
 
-Tests: `python3 -m unittest tests.test_jobs`
+Tests: `python3 -m unittest tests.test_jobs tests.test_workers`
 
 ## License
 

@@ -1,3 +1,3 @@
-"""orchmcp: Orca-style orchestration for dsh-tui workers in herdr panes."""
+"""orchmcp: other coding agents as workers, planners and reviewers in herdr panes."""
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"

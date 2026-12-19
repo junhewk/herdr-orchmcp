@@ -1,16 +1,18 @@
-# orchmcp v0.4 — one-page spec
+# orchmcp v0.5 — one-page spec
 
 ## Goal
 
-A main agent (Claude Code or Codex) hands self-contained tasks to local dsh-tui workers in visible
-herdr panes, from inside its own turn, through MCP tools. Context goes to workers and reports come
+A main agent (Claude Code or Codex) hands self-contained tasks to other coding agents in visible herdr
+panes, as workers, planners or reviewers, from inside its own turn, through MCP tools. Context goes to workers and reports come
 back without the main agent spending tokens on transport. That means no relaying of files or
 results, no screen reading, and no CLI output to parse.
 
 ## Non-goals
 
-- No headless workers: every worker is an interactive dsh-tui you can watch or take over.
-- No task planner: the main agent plans. `after` covers ordering between jobs.
+- No headless workers: every worker is an interactive session you can watch or take over.
+- No scheduler: the main agent decides what runs, or asks a planner. `after` covers ordering between jobs.
+- No nesting: orchmcp has no tools inside its own workers (`ORCHMCP_JOB`; for Codex passed with `-c`, as it hides the environment).
+- No answering prompts that are the user's (trust, permissions).
 - No automatic merging of `isolate` worktrees.
 
 ## Facts this rests on (verified 2026-12-19, herdr 0.9.5, dsh-tui 0.21.3, dsh-core 0.3.0-rc.2)
@@ -27,17 +29,38 @@ results, no screen reading, and no CLI output to parse.
 | herdr `agent prompt` works on Claude/Codex panes; Claude Code exports `CLAUDE_CODE_SESSION_ID` and `HERDR_PANE_ID` to MCP servers | Wake by prompt; the conversation digest comes from `~/.claude/projects/*/<session>.jsonl` |
 | Codex (0.177.4) strips `HERDR_*` from MCP servers unless `env_vars` lists them, names itself in `initialize`, and sends its session id as `_meta.threadId` with each tool call | The session id arrives late: it is used for the digest (`~/.codex/sessions/**/rollout-*-<id>.jsonl`), never for the state file, which is named after the pane |
 
+## Agents (`workers.py`; checked live 2026-12-19)
+
+| Agent | Session found by | End of turn | Interrupt |
+|---|---|---|---|
+| Claude Code 2.1.353 | `--session-id` we choose | `turn_duration` row; an answer row counts once herdr shows it idle | esc |
+| Codex 0.177.4 | job marker in the rollout's first user message | `task_complete`, `turn_aborted` | esc |
+| pi 1.10.0 | `--session-id` we choose | `stopReason` other than `toolUse` | esc |
+| OpenCode 1.19.6 | marker in `opencode.db`, top-level session | `finish` other than `tool-calls`, or an error | esc twice |
+| Hermes 1.0.4 | marker in `state.db` | `finish_reason` other than `tool_calls` | ctrl+c |
+| any other herdr kind | none: `herdr agent start`, then a prompt | its report file exists and herdr shows it idle | esc |
+
+- Follow-ups go through `herdr agent prompt`.
+- The marker is `orchmcp job <id> <uuid>`, in the first line of the brief.
+- Herdr shows Hermes idle while it works, so its state never ends a turn there. An interrupted turn that nobody recorded ends after 8 s of idle.
+- A report-file agent that is idle with an unchanged screen for 45 s and no report fails the job.
+- A turn that ended in an error while herdr still shows the agent working is being retried: keep waiting.
+- `agent`, `model` and `effort` come from the call, then the role, then `[agents.<name>]`. A role's model is not used when the call names another agent.
+
 ## Data model
 
 One Manager per MCP server process (= one requester session). Its state is saved in
 `~/.local/state/orchmcp/sessions/<session>.json`, and a restarted server reloads it.
 
-Job: `id` (w1…), `task`, `context`, `files`, `after`, `cwd`, `branch?`, `status`, `pane`, `tab`,
-`session`, `socket`, `answer_socket?`, `target` (the turn being awaited), `result` {turn, final, reason, model, files,
+Job: `id` (w1…), `uid`, `agent`, `role`, `read_only`, `model`, `effort`, `task`, `context`, `files`, `after`, `cwd`, `branch?`, `status`, `pane`, `tab`,
+`session`, `record?`, `socket?`, `answer_socket?`, `reports?`, `target` (the turn being awaited), `result` {turn, final, reason, model, files,
 tool_calls, seconds}, `question` {call, questions}, `delivered`, `error`, `brief`.
 
-Status: `queued → starting → working ⇄ question → done → (reply) working … → closed`. A job can
-also end `failed` (start timeout, pane closed, worker exited, dependency failed) or `cancelled`.
+Status: `queued → starting → working ⇄ question → done → (reply) working … → closed`. `starting` and
+`working` become `blocked` while the agent shows a prompt for the user. A job can also end `failed`
+(start timeout, pane closed, worker exited, dependency failed, or its turn ended in an error or with
+`FAILED:`, after which `reply`, or the user in the pane, can continue it) or `cancelled`. Cancelling a
+job that is still starting closes its pane.
 
 ## The worker plugin
 
@@ -65,10 +88,10 @@ registration or a file of that name that isn't ours stays as it is.
 
 ## Monitor (every 1.5 s, while any job is open)
 
-1. **starting:** match pane pids to an inject record, giving the session and socket. Rename the pane `orchmcp-<id>`. Fail after `start_timeout_s`.
+1. **starting:** find the worker's session (dsh-tui: match pane pids to an inject record, giving the session and socket). Rename the pane `orchmcp-<id>`. Fail after `start_timeout_s`.
 2. **pane or agent gone for more than 6 s:** the job fails, with the screen tail when the worker exited.
-3. **Fold the session events (plugin, or log file) into turns:**
-   - a pending question becomes `question`;
+3. **Fold the session record into turns:**
+   - a pending question, or a final message that starts with `QUESTION:`, becomes `question`;
    - an ended turn at or after `target` becomes `done` with its result (`cancelled` if an interrupt was requested);
    - a new turn started by hand in a done pane becomes `working` again.
 4. **queued:** start the job once its dependencies are done and fewer than `max_live` panes are open. If no slot is free, first close the oldest collected job's pane.
@@ -81,4 +104,6 @@ registration or a file of that name that isn't ours stays as it is.
 - v0.3: the same with the plugin: a multi-select answer recorded as options, and a late `reply` after a hand answer reported as such.
 - v0.4: a job run from the plugin's events alone folds to the same turns as the log; a `codex exec` session delegates, and the worker answers from the conversation digest.
 - Install: the real `herdr plugin install`, `update` and `dsh plugin add` in empty homes, then a live worker on the installed plugin.
-- 52 unit tests: `python3 -m unittest tests.test_jobs`.
+- v0.5, per agent (Claude Code, Codex, pi, OpenCode, Hermes, report file): task, follow-up, question, answer, cancel, continue. Reviewers of four agents could not write. An OpenCode planner, pi worker and Codex reviewer ran in a row through `after`.
+- v0.5: a Claude Code reviewer, started through orchmcp, reviewed the change itself; its ten findings are fixed and tested.
+- 75 unit tests: `python3 -m unittest tests.test_jobs tests.test_workers`.

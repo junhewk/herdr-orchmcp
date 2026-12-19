@@ -673,7 +673,7 @@ class Setup(unittest.TestCase):
     def test_missing_agents_are_skipped(self):
         code, out = self.run_setup()
         self.assertEqual(code, 0)
-        for s in ("Claude Code not found", "Codex not found", "dsh-tui is not on your PATH"):
+        for s in ("Claude Code not found", "Codex not found", "none found", "dsh is not on your PATH"):
             self.assertIn(s, out)
         self.assertFalse(self.codex.exists())
 

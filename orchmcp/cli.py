@@ -36,26 +36,28 @@ def render(sessions: list[dict]) -> str:
         for j in sorted(s["jobs"], key=lambda j: int(j["id"][1:])):
             res = j.get("result") or {}
             age = ""
-            if j["status"] in ("starting", "working", "question") and j.get("started"):
+            if j["status"] in ("starting", "working", "question", "blocked") and j.get("started"):
                 age = f"{int(now - j['started'])}s"
             elif res:
                 age = f"{res.get('seconds', 0)}s"
-            extra = res.get("final", "").strip().splitlines()[-1][:70] if j["status"] == "done" and res.get("final") else ""
+            extra = res.get("final", "").strip().splitlines()[-1][:70] if j["status"] in ("done", "failed") and res.get("final") else ""
             if j["status"] == "question":
                 qs = (j.get("question") or {}).get("questions") or [{}]
                 extra = "? " + str(qs[0].get("question", ""))[:70]
+            if j["status"] == "blocked":
+                extra = "! answer the prompt in its pane"
             if j.get("error") and j["status"] in ("failed", "cancelled"):
                 extra = j["error"].splitlines()[0][:70]
-            mark = "" if j.get("delivered") or j["status"] not in ("done", "failed", "question") else " *"
+            mark = "" if j.get("delivered") or j["status"] not in ("done", "failed", "question", "blocked") else " *"
             lines.append(f"  {j['id']:<4} {j['status'] + mark:<11} {j.get('pane') or '-':<9} {age:>6}  "
-                         f"{j['task'].splitlines()[0][:50]:<50}  {extra}")
+                         f"{' '.join(x for x in (j.get('agent', 'dsh'), j.get('role')) if x and x != 'worker'):<16} {j['task'].splitlines()[0][:50]:<50}  {extra}")
         lines.append("")
     lines.append("* = not yet collected by the requester")
     return "\n".join(lines)
 
 
 def main(argv: list[str] | None = None) -> None:
-    ap = argparse.ArgumentParser(prog="orchmcp", description="Local dsh-tui workers in herdr panes, for Claude Code / Codex over MCP.")
+    ap = argparse.ArgumentParser(prog="orchmcp", description="Other coding agents as workers in herdr panes, for Claude Code / Codex over MCP.")
     ap.add_argument("--version", action="version", version=f"orchmcp {__version__}")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("mcp", help="run the MCP server on stdio (what Claude Code / Codex start)")

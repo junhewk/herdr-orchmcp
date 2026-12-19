@@ -1,7 +1,7 @@
-"""Jobs: one delegated task = one dsh-tui worker session in a visible herdr pane.
+"""Jobs: one delegated task = one worker agent's session in a visible herdr pane.
 
 A job is started with its brief as the worker's first prompt, followed through the
-worker's session log (turns, final answer, questions), continued with prompts injected
+worker's session record (turns, final answer, questions), continued with prompts sent
 into the same session, and closed when its pane is no longer needed. The requester
 (Claude Code / Codex over MCP) only ever sees handles, statuses and final messages.
 """
@@ -13,16 +13,21 @@ import os
 import shlex
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import context, dsh, plugin
+from . import context, dsh, plugin, workers
 from .config import STATE_DIR, load_config
 from .herdr import Herdr, HerdrError
 
-LIVE = ("starting", "working", "question", "done", "failed", "cancelled")  # may hold a pane
-RUNNING = ("queued", "starting", "working")
-REPORTABLE = ("done", "failed", "cancelled", "question")
+LIVE = ("starting", "working", "blocked", "question", "done", "failed", "cancelled")  # may hold a pane
+RUNNING = ("queued", "starting", "working", "blocked")
+REPORTABLE = ("done", "failed", "cancelled", "question", "blocked")
+RESTING = ("failed", "cancelled")  # over, but the user may go on in the pane
+FOLLOWED = ("starting", "working", "blocked", "question", "done", *RESTING)
+BLOCKED_AFTER_S = 3  # a prompt that stays up this long is waiting for the user
+CANCEL_SETTLE_S = 8  # an interrupted agent that recorded no end of its turn, and sits idle this long, has stopped
 INLINE_BRIEF_MAX = 100_000  # bytes; one argv string may not exceed 128 KiB on Linux
 
 
@@ -61,7 +66,7 @@ class Parent:
 
 
 class DshAdapter:
-    """The worker side, as Manager needs it. Tests replace this with a fake."""
+    """dsh-tui's side of a job. Tests replace this with a fake."""
 
     def __init__(self, h: Herdr):
         self.h = h
@@ -130,6 +135,47 @@ class DshAdapter:
         self.h.keys(pane, "esc")
 
 
+class Dsh(workers.Worker):
+    """dsh-tui, the default worker: it reports its own state and asks questions in a dialog we can answer."""
+
+    watch_blocked = False
+    native_questions = True
+    ask = ("If you need a decision from the requester, ask with your ask_user_question tool; the requester answers it."
+           " Approval prompts being off in this session only means tool actions are not approved interactively;"
+           " it does not stop you from asking questions.")
+
+    def __init__(self, manager: "Manager", spec: dict):
+        super().__init__(manager.h, "dsh", spec)
+        self.m = manager
+
+    def command(self, job):
+        return [*(self.spec.get("command") or self.m.cfg["worker"]["command"]), *(self.spec.get("args") or []),
+                *((self.spec.get("read_only_args") or []) if job.get("read_only") else [])]
+
+    def prepare(self, job):
+        return self.m._with_plugin(job, self.command(job))
+
+    def start(self, job, command, brief, inline):
+        self.h.run(job["pane"], self.m.adapter.launch_command(command, brief, inline))
+
+    def find(self, job, state):
+        rec = self.m.adapter.find_session(job["pane"])
+        return {"session": rec["sessionId"], "socket": rec["socketPath"]} if rec else None
+
+    def events(self, job) -> list[dict]:
+        """The job's events, through its plugin's answer socket when it has one."""
+        return self.m.adapter.events(job["session"], job.get("answer_socket")) if job["session"] else []
+
+    def turns(self, job, state=None):
+        return dsh.turns(self.events(job))
+
+    def send(self, job, text):
+        self.m.adapter.inject(job["socket"], text)
+
+    def interrupt(self, job):
+        self.m.adapter.interrupt(job["pane"])
+
+
 class JobError(ValueError):
     pass
 
@@ -151,6 +197,7 @@ class Manager:
         self.lock = threading.RLock()
         self.changed = threading.Condition(self.lock)
         self.waiters = 0
+        self._workers: dict[str, workers.Worker] = {}
         self.wake_due: float | None = None
         self.woken: str = ""
         self._load()
@@ -159,10 +206,13 @@ class Manager:
 
     def delegate(self, task: str, context_notes: str = "", files: list[str] | None = None,
                  after: list[str] | None = None, cwd: str | None = None, isolate: bool = False,
-                 diff: str | None = None, share_conversation: bool | None = None, name: str | None = None) -> dict:
+                 diff: str | None = None, share_conversation: bool | None = None, name: str | None = None,
+                 agent: str | None = None, role: str | None = None, model: str | None = None,
+                 effort: str | None = None) -> dict:
         if not (task or "").strip():
             raise JobError("task is empty")
         with self.lock:
+            who = self._who(agent, role, model, effort)
             after = [a.strip() for a in after or [] if a.strip()]
             for a in after:
                 if a not in self.jobs:
@@ -173,11 +223,12 @@ class Manager:
             self.seq += 1
             jid = f"w{self.seq}"
             job = {
-                "id": jid, "name": (name or "").strip(), "task": task.strip(), "context": context_notes or "",
+                "id": jid, "uid": str(uuid.uuid4()), **who, "name": (name or "").strip(), "task": task.strip(), "context": context_notes or "",
                 "files": list(files or []), "after": after, "cwd": cwd, "branch": None,
                 "diff": diff or None,
-                "share_conversation": self.cfg["context"]["share_conversation"] if share_conversation is None else bool(share_conversation),
-                "status": "queued", "pane": None, "tab": None, "session": None, "socket": None, "answer_socket": None,
+                "share_conversation": self.cfg["roles"][who["role"]].get("share_conversation", self.cfg["context"]["share_conversation"])
+                if share_conversation is None else bool(share_conversation),
+                "status": "queued", "pane": None, "tab": None, "session": None, "record": None, "socket": None, "answer_socket": None,
                 "target": 1, "result": None, "question": None, "delivered": False, "error": None,
                 "cancel_requested": False, "created": self.clock(), "started": None, "finished": None,
                 "brief": None, "missing_since": None,
@@ -198,7 +249,7 @@ class Manager:
             try:
                 while True:
                     ready = [j for j in sel if self._reportable(j)]
-                    busy = [j for j in sel if j["status"] in RUNNING]
+                    busy = [j for j in sel if j["status"] in RUNNING and j not in ready]
                     if ready and (not all_ or not busy):
                         break
                     if not busy:
@@ -222,7 +273,9 @@ class Manager:
         with self.lock:
             job = self._get(jid)
             st = job["status"]
-            if st == "question":
+            worker = self._worker(job)
+            asked = st == "question" and not (job["question"] or {}).get("call")  # ended its turn to ask
+            if st == "question" and not asked:
                 questions = (job["question"] or {}).get("questions") or []
                 ans = list(answers or [])
                 if not ans:
@@ -237,7 +290,7 @@ class Manager:
                     self.adapter.answer(job["pane"], questions, ans, job.get("answer_socket"))
                 except plugin.Refused as e:
                     refused = e
-                recorded = dsh.wait_for(lambda: dsh.question_answer(self._events(job), call),
+                recorded = dsh.wait_for(lambda: dsh.question_answer(worker.events(job), call),
                                         1 if refused else 6, 0.4)
                 if refused and not recorded:
                     raise JobError(f"{jid} did not take the answer: {refused}. Call wait to see where it is now")
@@ -248,15 +301,21 @@ class Manager:
                 if refused:
                     out["error"] = "already answered in the worker's pane; your answer was not used"
                 return out
-            if st in ("done", "cancelled"):
-                if not job["socket"]:
+            gave_up = st == "failed" and not job["error"] and self.h.pane(job["pane"])  # said so itself; may be told how
+            if st in ("done", "cancelled") or asked or gave_up:
+                if not job["session"]:
                     raise JobError(f"{jid} has no session to continue")
-                started = max(dsh.turns(self._events(job)) or [0])
-                self.adapter.inject(job["socket"], text)
+                text = text or "\n".join(answers or [])
+                if not text.strip():
+                    raise JobError("text is empty")
+                started = max(worker.turns(job) or [0])
+                worker.send(job, text)
                 job.update(status="working", target=started + 1, delivered=False, cancel_requested=False,
-                           finished=None, started=self.clock())
+                           question=None, finished=None, started=self.clock())
                 self._save()
                 return self.view(job)
+            if st == "blocked":
+                raise JobError(f"{jid} is stopped at a prompt in its pane {job['pane']} that only the user should answer there")
             if st in ("working", "starting", "queued"):
                 raise JobError(f"{jid} is {st}; wait for it (or cancel it) before sending a follow-up")
             raise JobError(f"{jid} is {st}; delegate a new job instead")
@@ -266,9 +325,14 @@ class Manager:
             job = self._get(jid)
             if job["status"] == "queued":
                 job.update(status="cancelled", finished=self.clock(), error="cancelled before it started")
-            elif job["status"] in ("starting", "working", "question"):
-                self.adapter.interrupt(job["pane"])
-                job["cancel_requested"] = True
+            elif job["status"] == "question" and not (job["question"] or {}).get("call"):
+                job.update(status="cancelled", question=None, finished=self.clock())  # its turn is over already
+            elif "starting" in (job["status"], job["status"] == "blocked" and job["was"]):
+                self._close_pane(job)  # an interrupt could come too early to count
+                job.update(status="cancelled", finished=self.clock(), error="cancelled before it began; its pane was closed")
+            elif job["status"] in ("working", "blocked", "question"):
+                self._worker(job).interrupt(job)
+                job.update(cancel_requested=True, cancel_at=self.clock())
             else:
                 raise JobError(f"{jid} is {job['status']}; nothing to cancel")
             self._save()
@@ -290,7 +354,7 @@ class Manager:
                 self._close_pane(j)
                 if j["status"] in RUNNING or j["status"] == "question":
                     j.update(error="closed while running", finished=self.clock())
-                j["status"] = "closed"
+                j.update(status="closed", ended_as=j["status"])
                 closed.append(j["id"])
             self._save()
             self.changed.notify_all()
@@ -308,7 +372,7 @@ class Manager:
                     raise JobError(f"{jid} has no pane")
                 lines = [l for l in self.h.read(job["pane"], "visible").splitlines() if l.strip()]
                 return {"id": jid, "screen": "\n".join(lines[-60:])}
-            ts = dsh.turns(self._events(job)) if job["session"] else {}
+            ts = self._worker(job).turns(job) if job["session"] else {}
             if part == "turn":
                 n = (job["result"] or {}).get("turn") or (max(ts) if ts else None)
                 t = ts.get(n) if n else None
@@ -323,7 +387,7 @@ class Manager:
 
     def tick(self) -> None:
         with self.lock:
-            active = [j for j in self.jobs.values() if j["status"] in ("starting", "working", "question", "done")]
+            active = [j for j in self.jobs.values() if j["status"] in FOLLOWED]
             if not active and not any(j["status"] == "queued" for j in self.jobs.values()) and self.wake_due is None:
                 return
             try:
@@ -334,8 +398,11 @@ class Manager:
             for job in list(self.jobs.values()):
                 try:
                     changed |= self._refresh(job, agents)
-                except (HerdrError, OSError, ValueError) as e:
-                    job["error"] = f"refresh: {e}"
+                    job["trouble"] = None
+                except Exception as e:  # one job's trouble must not stop the others
+                    if not job.get("trouble"):
+                        _log(f"refresh {job['id']}: {type(e).__name__}: {e}")
+                    job["trouble"] = f"{type(e).__name__}: {e}"
             for job in list(self.jobs.values()):
                 if job["status"] == "queued":
                     changed |= self._advance(job)
@@ -357,8 +424,9 @@ class Manager:
         """Start a queued job when its dependencies are done and a pane slot is free."""
         for d in job["after"]:
             dep = self.jobs[d]
-            if dep["status"] in ("failed", "cancelled") or (dep["status"] == "closed" and not dep["result"]):
-                job.update(status="failed", error=f"dependency {d} {dep['status']}", finished=self.clock())
+            ended = dep.get("ended_as") or dep["status"] if dep["status"] == "closed" else dep["status"]
+            if ended in RESTING or (dep["status"] == "closed" and not dep["result"]):
+                job.update(status="failed", error=f"dependency {d} {ended}", finished=self.clock())
                 return True
             if dep["status"] not in ("done", "closed"):
                 return False
@@ -366,17 +434,46 @@ class Manager:
             return False
         try:
             self._start(job)
-        except (HerdrError, OSError, RuntimeError) as e:
-            job.update(status="failed", error=f"start: {e}", finished=self.clock())
+        except Exception as e:
+            job.update(status="failed", error=f"start: {e if str(e) else type(e).__name__}", finished=self.clock())
         return True
 
     def _start(self, job: dict) -> None:
         brief = self._write_brief(job)
         inline = brief.stat().st_size <= INLINE_BRIEF_MAX
-        command, env = self._with_plugin(job, list(self.cfg["worker"]["command"]))
+        worker = self._worker(job)
+        command, env = worker.prepare(job)
         tab, pane = self._place(job["cwd"], {"ORCHMCP_JOB": job["id"], **env})
         job.update(tab=tab, pane=pane, status="starting", started=self.clock(), brief=str(brief))
-        self.h.run(pane, self.adapter.launch_command(command, brief, inline))
+        worker.start(job, command, brief, inline)
+
+    def _who(self, agent: str | None, role: str | None, model: str | None, effort: str | None) -> dict:
+        """Which agent takes the job, in what role, on what model: the call, then the role, then the agent's settings."""
+        role = (role or "worker").strip().lower()
+        if role not in self.cfg["roles"]:
+            raise JobError(f"unknown role {role!r}; known: {', '.join(self.cfg['roles'])}")
+        r = self.cfg["roles"][role]
+        name = (agent or r.get("agent") or self.cfg["worker"]["agent"]).strip().lower()
+        name = workers.ALIASES.get(name, name)
+        worker = self._worker({"agent": name})
+        own = not agent or name == workers.ALIASES.get(r.get("agent") or "", r.get("agent"))  # a role's model is for its agent
+        out = {"agent": name, "role": role, "read_only": bool(r.get("read_only"))}
+        for what, given in (("model", model), ("effort", effort)):
+            v = given or (r.get(what) if own else "") or worker.spec.get(what) or ""
+            if v and not worker.supports(what):
+                raise JobError(f"orchmcp can't set the {what} for {name}; set it in {name} itself, or in args under [agents.{name}]")
+            out[what] = str(v)
+        return out
+
+    def _worker(self, job: dict) -> workers.Worker:
+        name = job.get("agent") or "dsh"
+        if name not in self._workers:
+            spec = self.cfg["agents"].get(name, {})
+            w = Dsh(self, spec) if (spec.get("kind") or name) == "dsh" else workers.make(self.h, name, spec, self.clock)
+            if w is None:
+                raise JobError(f"unknown agent {name!r}; known: {', '.join(dict.fromkeys([*self.cfg['agents'], *workers.HERDR_KINDS]))}")
+            self._workers[name] = w
+        return self._workers[name]
 
     def _with_plugin(self, job: dict, command: list[str]) -> tuple[list[str], dict]:
         """Load dsh-orchmcp into this worker, if there is one, and give it a socket to answer on."""
@@ -395,13 +492,37 @@ class Manager:
 
     def _refresh(self, job: dict, agents: dict) -> bool:
         st = job["status"]
-        if st not in ("starting", "working", "question", "done"):
+        if st not in FOLLOWED:
             return False
         now = self.clock()
+        worker = self._worker(job)
+        if st in RESTING:
+            if job["error"] or not job["session"] or job["pane"] not in agents:
+                return False
+            return self._resumed(job, worker.turns(job))
+        state = (agents.get(job["pane"]) or {}).get("agent_status")
+        if worker.watch_blocked:
+            if state == "blocked" and st != "blocked":
+                job["blocked_since"] = job.get("blocked_since") or now
+                if now - job["blocked_since"] < BLOCKED_AFTER_S:
+                    return False
+                job.update(status="blocked", was=st, was_delivered=job["delivered"], delivered=False, screen=self._screen_tail(job, 15))
+                return True
+            if state == "blocked":
+                return False
+            job["blocked_since"] = None
+            if st == "blocked":  # answered, or the pane is gone
+                st = job["was"]
+                job.update(status=st, screen=None, delivered=job.get("was_delivered", False), start_from=now)
+                return True
         if st == "starting":
-            rec = self.adapter.find_session(job["pane"])
+            try:
+                rec = worker.find(job, state)
+            except workers.StartFailed as e:
+                job.update(status="failed", finished=now, error=f"{e}; screen:\n" + self._screen_tail(job))
+                return True
             if rec:
-                job.update(status="working", session=rec["sessionId"], socket=rec["socketPath"])
+                job.update(status="working", **rec)
                 for name in (f"orchmcp-{job['id']}", f"orchmcp-{self.tag}-{job['id']}"):
                     try:
                         self.h.rename(job["pane"], name)
@@ -409,7 +530,7 @@ class Manager:
                     except HerdrError:
                         continue
                 return True
-            if now - job["started"] > float(self.cfg["worker"]["start_timeout_s"]):
+            if now - (job.get("start_from") or job["started"]) > float(self.cfg["worker"]["start_timeout_s"]):
                 job.update(status="failed", finished=now,
                            error="worker session did not start; screen:\n" + self._screen_tail(job))
                 return True
@@ -430,43 +551,60 @@ class Manager:
             return True
         job["missing_since"] = None
 
-        ts = dsh.turns(self._events(job))
+        ts = worker.turns(job, state)
+        if job["cancel_requested"] and state in ("idle", "done") and now - (job.get("cancel_at") or now) > CANCEL_SETTLE_S:
+            t = ts[max(ts)] if ts and max(ts) >= job["target"] else dsh.Turn(job["target"])
+            if not t.ended:
+                ts = {**ts, t.n: dsh.Turn(**{**t.__dict__, "ended": True, "reason": "interrupted"})}
         if not ts:
             return False
         latest = ts[max(ts)]
-        if latest.question and not latest.ended:
+        asked = st == "question" and not (job["question"] or {}).get("call")
+        if latest.question and not latest.ended and worker.native_questions:
             if st != "question" or (job["question"] or {}).get("call") != latest.question["call"]:
                 job.update(status="question", question=latest.question, delivered=False)
                 return True
             return False
-        if st == "question":
+        if st == "question" and not asked:
             job.update(status="working", question=None)
             st = "working"
         if st == "working":
             ended = [t for n, t in ts.items() if n >= job["target"] and t.ended]
             if ended:
                 t = max(ended, key=lambda t: t.n)
+                fine = t.reason in ("completed", "answered")
+                if not fine and state == "working" and worker.watch_blocked:
+                    return False  # e.g. retrying after an error
+                if t.reason == "no report":
+                    job.update(status="failed", finished=now, error="went idle without writing its report; screen:\n" + self._screen_tail(job))
+                    return True
+                question = None if worker.native_questions else workers.question_in(t.final)
+                gave_up = workers.gave_up(_clean_final(t.final))
                 files = []
                 for n in range(job["target"], t.n + 1):
                     for f in (ts[n].files if n in ts else []):
                         if f not in files:
                             files.append(f)
-                cancelled = job["cancel_requested"] and t.reason != "completed"
+                cancelled = job["cancel_requested"] and not fine
                 job.update(
-                    status="cancelled" if cancelled else "done",
+                    status="cancelled" if cancelled else "question" if question else "done" if fine and not gave_up else "failed",
+                    question={"turn": t.n, "questions": [{"question": question}]} if question else None,
                     finished=now, delivered=False, cancel_requested=False,
-                    result={"turn": t.n, "final": _clean_final(t.final), "reason": t.reason, "model": t.model,
+                    result={"turn": t.n, "final": _clean_final(t.final), "reason": "completed" if fine else t.reason, "model": t.model,
                             "files": [_rel(f, job["cwd"]) for f in files], "tool_calls": sum(ts[n].tool_calls for n in range(job["target"], t.n + 1) if n in ts),
                             "seconds": round(now - (job["started"] or now))},
                 )
                 return True
             return False
-        # done: the user may have continued the session by hand; follow the new turn.
+        return self._resumed(job, ts)
+
+    def _resumed(self, job: dict, ts: dict) -> bool:
+        """The user may have continued a finished worker by hand; follow the new turn."""
         last = (job["result"] or {}).get("turn") or 0
-        if max(ts) > last and not latest.ended:
-            job.update(status="working", target=max(ts), delivered=False, started=now, finished=None)
-            return True
-        return False
+        if not ts or max(ts) <= last or ts[max(ts)].ended:
+            return False
+        job.update(status="working", target=max(ts), delivered=False, started=self.clock(), finished=None, question=None)
+        return True
 
     def _maybe_wake(self, agents: dict) -> None:
         if not self.cfg["wake"]["enabled"] or not self.parent.pane:
@@ -489,7 +627,7 @@ class Manager:
         if parent and parent.get("agent_status") in ("working", "blocked"):
             return  # try again once it settles
         running = sum(1 for j in self.jobs.values() if j["status"] in RUNNING)
-        parts = [f"{j['id']} " + ("has a question" if j["status"] == "question" else j["status"]) for j in pending]
+        parts = [f"{j['id']} " + ({"question": "has a question", "blocked": "is stopped at a prompt only the user should answer, in its pane"}.get(j["status"], j["status"])) for j in pending]
         text = (f"[orchmcp] {', '.join(parts)}" + (f" ({running} still running)" if running else "")
                 + ". Call the orchmcp wait tool to collect.")
         try:
@@ -518,10 +656,6 @@ class Manager:
             raise JobError(f"unknown job {jid!r}; known: {', '.join(self.jobs) or 'none'}")
         return job
 
-    def _events(self, job: dict) -> list[dict]:
-        """The job's events, through its plugin's answer socket when it has one."""
-        return self.adapter.events(job["session"], job.get("answer_socket"))
-
     def _live_count(self) -> int:
         return sum(1 for j in self.jobs.values() if j["status"] in LIVE and j["pane"])
 
@@ -533,7 +667,7 @@ class Manager:
             return False
         j = min(idle, key=lambda j: j["finished"] or 0)
         self._close_pane(j)
-        j["status"] = "closed"
+        j.update(status="closed", ended_as=j["status"])
         return True
 
     def _close_pane(self, job: dict) -> None:
@@ -542,6 +676,9 @@ class Manager:
                 self.h.close(job["pane"])
             except HerdrError:
                 pass
+        if job["pane"]:
+            self._worker(job).closed(job, last=not any(
+                j is not job and j["cwd"] == job["cwd"] and j["status"] in LIVE for j in self.jobs.values()))
         if job.get("answer_socket"):  # closing the pane kills dsh before it can clean up
             Path(job["answer_socket"]).unlink(missing_ok=True)
 
@@ -578,7 +715,8 @@ class Manager:
 
     def _write_brief(self, job: dict) -> Path:
         c = self.cfg["context"]
-        out = [f"[orchmcp job {job['id']}: delegated to you by a {self.parent.agent} session in {self.parent.cwd}]", "",
+        worker, role = self._worker(job), self.cfg["roles"][job["role"]].get("instructions")
+        out = [f"[{workers.marker(job)}: delegated to you by a {self.parent.agent} session in {self.parent.cwd}]", "",
                "## Task", job["task"]]
         if job["context"].strip():
             out += ["", "## Context from the requester", job["context"].strip()]
@@ -594,20 +732,24 @@ class Manager:
                 if len(final) > cap:
                     final = final[:cap] + " […]"
                 out += [f"### {d}: {dep['task'].splitlines()[0][:120]}",
+                        *([f"Its work is on branch {dep['branch']}, in {dep['cwd']}"] if dep["branch"] else []),
                         f"Changed files: {', '.join(res.get('files') or []) or 'none recorded'}", final]
         if job["branch"]:
             out += ["", "## Workspace",
                     f"You are in a separate git worktree on branch {job['branch']}. Commit your work there when done."]
+        if role:
+            out += ["", "## Your role", role.strip()]
         out += ["", "## How to work and report",
+                f"- Work in {job['cwd']}; paths in the task are relative to it.",
                 "- Do only this task. Other workers may be editing other parts of this project at the same time.",
                 "- Do not commit, push, or switch branches unless the task says to."
                 if not job["branch"] else "- Do not push or switch branches.",
-                "- If you need a decision from the requester, ask with your ask_user_question tool; the requester answers it."
-                " Approval prompts being off in this session only means tool actions are not approved interactively;"
-                " it does not stop you from asking questions.",
-                "- Verify your work (run tests or the code) where you can.",
-                "- End with a short report as your final message: what you did, files changed, how you verified it,"
-                " anything left open. Under 10 lines. Your final message is passed back to the requester word for word."]
+                "- " + worker.ask, "- " + workers.GIVE_UP]
+        if not role:
+            out += ["- Verify your work (run tests or the code) where you can.",
+                    "- End with a short report as your final message: what you did, files changed, how you verified it,"
+                    " anything left open. Under 10 lines."]
+        out += ["- Your final message is passed back to the requester word for word.", *worker.report_note(job)]
         if job["diff"]:
             out += ["", f"## Current uncommitted changes (git diff {job['diff']})", "```diff",
                     context.diff(job["cwd"], job["diff"], int(c["diff_chars"])), "```"]
@@ -623,7 +765,10 @@ class Manager:
 
     def view(self, job: dict, full: bool = False) -> dict:
         task = job["task"].splitlines()[0]
-        v = {"id": job["id"], "status": job["status"], "task": task if len(task) <= 60 else task[:59] + "…"}
+        v = {"id": job["id"], "status": job["status"], "task": task if len(task) <= 60 else task[:59] + "…",
+             "agent": job.get("agent") or "dsh"}
+        if job.get("role") not in (None, "worker"):
+            v["role"] = job["role"]
         if job["name"]:
             v["name"] = job["name"]
         if job["pane"]:
@@ -632,18 +777,20 @@ class Manager:
             v["branch"] = job["branch"]
         if job["after"] and job["status"] == "queued":
             v["after"] = job["after"]
-        if job["error"]:
-            v["error"] = job["error"]
+        if job["error"] or job.get("trouble"):
+            v["error"] = job["error"] or f"can't follow it right now: {job['trouble']}"
         res = job["result"]
-        if res and job["status"] in ("done", "cancelled", "closed"):
+        if res and (job["status"] in ("done", "cancelled", "closed") or job["status"] == "failed" and not job["error"]):
             v.update(turn=res["turn"], reason=res["reason"], model=res["model"], files=res["files"],
                      tool_calls=res["tool_calls"], seconds=res["seconds"])
             if full:
-                cap = int(self.cfg["result"]["chars"])
+                cap = int(self.cfg["roles"].get(job.get("role"), {}).get("result_chars") or self.cfg["result"]["chars"])
                 final = res["final"] or "(the worker ended without a final message)"
                 v["final"] = final if len(final) <= cap else final[:cap] + f"\n[… cut at {cap} chars; result(handle) has the rest]"
         if job["status"] == "question" and job["question"]:
             v["questions"] = job["question"]["questions"]
+        if job["status"] == "blocked":
+            v["screen"] = job.get("screen") or ""
         return v
 
     def _save(self) -> None:
@@ -661,6 +808,10 @@ class Manager:
             return
         self.seq = int(data.get("seq", 0))
         self.jobs = data.get("jobs") or {}
+        for job in self.jobs.values():  # saved by a version that only knew dsh
+            for k, v in {"uid": str(uuid.uuid4()), "agent": "dsh", "role": "worker", "read_only": False,
+                         "model": "", "effort": "", "record": None}.items():
+                job.setdefault(k, v)
         self.woken = data.get("woken", "")
 
 
@@ -673,6 +824,8 @@ def _clean_final(text: str) -> str:
 
 
 def _rel(path: str, cwd: str) -> str:
+    if not os.path.isabs(path):
+        return path
     try:
         r = os.path.relpath(path, cwd)
     except ValueError:

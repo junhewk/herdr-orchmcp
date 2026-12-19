@@ -14,7 +14,8 @@ import subprocess
 import tomllib
 from pathlib import Path
 
-from . import plugin
+from . import plugin, workers
+from .config import CONFIG_PATH, load_config
 
 LAUNCHER = Path(__file__).resolve().parents[1] / "bin" / "orchmcp"
 DSH_PLUGIN = "dsh plugin --profile dsh-tui add github:junhewk/dsh-orchmcp"
@@ -34,11 +35,15 @@ def main() -> int:
         return 1
     say(register_claude(link))
     say(register_codex(link))
-    for tool, why in (("dsh-tui", "the workers run in it"), ("herdr", "workers get their panes from it")):
-        if not shutil.which(tool):
-            say(f"{tool} is not on your PATH; {why}")
-    if not plugin.installed() and not plugin.find("auto"):
-        say(f"optional, to answer workers' questions without typing: {DSH_PLUGIN}")
+    if not shutil.which("herdr"):
+        say("herdr is not on your PATH; workers get their panes from it")
+    cfg = load_config()
+    found, default = workers.available(cfg), cfg["worker"]["agent"]
+    say(f"agents it can use as workers: {', '.join(found) or 'none found'}; default: {default}")
+    if default not in found:
+        say(f'{default} is not on your PATH; set another default in {CONFIG_PATH}: [worker] agent = "{(found or ["codex"])[0]}"')
+    if "dsh" in found and not plugin.installed() and not plugin.find("auto"):
+        say(f"for dsh-tui workers, to answer their questions without typing: {DSH_PLUGIN}")
     say("done. Start Claude Code or Codex in a herdr pane to use it")
     return 0
 

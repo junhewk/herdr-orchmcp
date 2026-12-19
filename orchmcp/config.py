@@ -9,7 +9,9 @@ from pathlib import Path
 
 DEFAULTS: dict = {
     "worker": {
-        # Worker launch command; orchmcp appends `-- <prompt>`.
+        # The agent a delegate goes to when neither the call nor its role names one.
+        "agent": "dsh",
+        # dsh-tui's launch command; orchmcp appends `-- <prompt>`. Other agents: [agents.<name>] below.
         "command": ["dsh-tui"],
         # The dsh-orchmcp plugin: "auto" uses the one installed in the dsh-tui profile, or else a checkout
         # next to this one; or give a checkout's path, used when none is installed; "" turns it off.
@@ -20,6 +22,38 @@ DEFAULTS: dict = {
         "per_tab": 4,
         # Give up if the worker's session hasn't appeared after this long.
         "start_timeout_s": 90,
+    },
+    # Per agent: command, args (always added), read_only_args (added for planner and reviewer), model, effort,
+    # data_dir (where it keeps its sessions, if moved). A new name needs `kind`: one of these, or any agent herdr knows.
+    "agents": {
+        "dsh": {},
+        "codex": {"read_only_args": ["--sandbox", "read-only", "--ask-for-approval", "never"]},
+        # "auto": Claude Code judges each action itself; only risky ones stop for the user.
+        "claude": {"args": ["--permission-mode", "auto", "--disallowedTools", "AskUserQuestion,EnterPlanMode"],
+                   "read_only_args": ["--disallowedTools", "Edit,Write,NotebookEdit"]},
+        "pi": {"read_only_args": ["--exclude-tools", "edit,write"]},
+        "opencode": {"read_only_args": ["--agent", "plan"]},
+        "hermes": {"command": ["hermes", "chat"], "args": ["--source", "tool"]},
+        "agy": {"args": ["--mode", "accept-edits"]},
+    },
+    # Per role: agent, model, effort (empty: the worker's), read_only, share_conversation, result_chars (cap on
+    # what `wait` returns), instructions. Add your own the same way. The reviewer does not see the requester's conversation, so that it judges the work and not the story.
+    "roles": {
+        "worker": {},
+        "planner": {"read_only": True, "result_chars": 12000, "instructions": """\
+You are the planner. Do not change any files; read whatever you need and work out how the task should be done.
+Your final message is the plan, for the requester and the workers who will carry it out:
+- The approach in a few sentences, and why, where there was a real choice.
+- Numbered steps. Write each so a worker who sees nothing else can do it: goal, files, constraints, how to check it.
+  Say which steps depend on others and which can run in parallel without touching the same files.
+- Risks, and decisions that are the requester's to make."""},
+        "reviewer": {"read_only": True, "share_conversation": False, "result_chars": 12000, "instructions": """\
+You are the reviewer. Do not change any files. Review the work named in the task; if no diff is included below, start
+with `git status` and `git diff`. Read the surrounding code, and run tests or small checks to confirm what you suspect.
+Your final message is the review:
+- Findings, worst first: file:line, what goes wrong and when, how to fix it. Only real problems, not taste.
+- What you checked and how, and what you could not check.
+- Last line: `VERDICT: approve` or `VERDICT: changes needed`."""},
     },
     "context": {
         # Hand workers a digest of the requester's recent conversation.
@@ -52,6 +86,11 @@ def load_config(path: str | Path | None = None) -> dict:
         with open(p, "rb") as f:
             user = tomllib.load(f)
         for section, values in user.items():
-            if isinstance(values, dict) and section in cfg:
-                cfg[section].update(values)
+            if not isinstance(values, dict) or section not in cfg:
+                continue
+            for key, v in values.items():
+                if section in ("agents", "roles") and isinstance(v, dict):
+                    cfg[section].setdefault(key, {}).update(v)
+                else:
+                    cfg[section][key] = v
     return cfg

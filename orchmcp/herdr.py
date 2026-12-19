@@ -102,6 +102,11 @@ class Herdr:
 
     # -- agents & ui --------------------------------------------------------
 
+    def start_agent(self, pane_id: str, name: str, kind: str, args: list[str]) -> subprocess.Popen:
+        """Start one of herdr's known agents in a shell pane. Returns at once; herdr waits until it is ready."""
+        return subprocess.Popen([self.bin, "agent", "start", name, "--kind", kind, "--pane", pane_id, "--", *args],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
     def rename(self, pane_id: str, name: str) -> None:
         self._json(["agent", "rename", pane_id, name])
 
