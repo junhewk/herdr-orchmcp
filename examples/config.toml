@@ -1,38 +1,20 @@
 # ~/.config/orchd/config.toml — every key is optional; these are the defaults.
 
 [worker]
-# Typed into each worker pane. Example for a dedicated dsh profile:
-#   command = ["dsh-tui", "--profile", "worker"]
-command = ["dsh-tui"]
-# Agent label herdr reports for the worker (dsh-tui reports itself as "dsh-tui").
-agent = "dsh-tui"
-# Warn once if the worker's screen never shows this model ("" turns the check off).
-# dsh-tui takes its model from ~/.dsh-tui/model.json, which outranks the profile.
-expect_model = "qwen4-35b-a3b"
-# Send /new before every task after the first, so each task starts with a clean context.
-fresh_session = true
-new_session_command = "/new"
-ready_timeout_s = 90
-# Workers per "orchd <run>" tab (2x2 grid), then another tab.
-per_tab = 4
+command = ["dsh-tui"]     # orchd appends `-- <brief>`
+max_live = 4              # worker panes open at once; more delegates queue
+per_tab = 4               # panes per `orchd` tab (2x2), then another tab
+start_timeout_s = 90      # fail a job whose dsh session hasn't appeared by then
 
-[engine]
-# Reminders when a worker ends its turn without `orchd done`, before the dispatch is "stalled".
-nudges = 1
-# Press Enter again if a prompt shows no activity after this many seconds.
-submit_retry_s = 20
-# A worker whose agent vanished this long ago is treated as exited.
-gone_grace_s = 15
-# Characters of each dependency's report copied into a dependent task's brief.
-dep_result_chars = 2500
-# Failed starts/exits of one task before it fails for good.
-max_failed_dispatches = 3
+[context]
+share_conversation = true # give workers a digest of the requester's recent conversation
+conversation_chars = 6000
+diff_chars = 20000        # cap on `git diff` copied into a brief
+dependency_chars = 8000   # cap on each `after` job's report copied into a brief
 
-[coordinator]
-# "prompt": type a one-line wake into the coordinator pane when its agent is idle (Orca-style).
-# "notify": herdr notification only. "off": nothing (use `orchd check --wait`).
-wake = "prompt"
+[result]
+chars = 4000              # cap on the final message `wait` returns; `result` has the rest
 
-[notify]
-# herdr notifications for questions, escalations, stalls, failures and a settled run.
-enabled = true
+[wake]
+enabled = true            # prompt the requester's pane when results are ready and nobody is waiting
+delay_s = 3               # let results from parallel workers bunch up first

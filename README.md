@@ -1,115 +1,95 @@
 # orchd
 
-Orca-style orchestration for herdr. A coordinator (you, or an agent such as Claude Code) defines a
-run and a task DAG; dsh-tui workers in visible herdr panes carry out the tasks and report back
-through a small CLI. The protocol lives in the tool and in a brief written for each dispatch, so
-the coordinator's prompt stays short.
+Local worker agents for Claude Code and Codex. Each worker is a real dsh-tui session in a
+visible herdr pane, running a local model. Your main agent hands work out and gets reports back
+through MCP tools. It does that itself, inside its own turn: no CLI to drive, no
+screens to read.
 
-- Python 3.11+ standard library only. No daemon, no database: one JSON file per run.
-- Workers are interactive dsh-tui sessions you can watch, type into, or take over.
-- Event-driven: a herdr plugin hook advances the run whenever a worker or the coordinator changes
-  state.
-
-## Install (on the machine that runs the herdr server)
-
-```sh
-ln -s "$PWD/bin/orchd" ~/.local/bin/orchd          # workers call `orchd` by name
-herdr plugin link "$PWD"                            # event hook + board pane + actions
-ln -s "$PWD/skills/orchd" ~/.claude/skills/orchd    # optional: coordinator skill for Claude Code
-cp examples/config.toml ~/.config/orchd/config.toml # optional
+```
+Claude Code / Codex ──MCP──▶ orchd mcp ──herdr CLI──▶ worker panes (dsh-tui)
+        ▲                       │  ├─ inject socket ──▶ prompts into the live session
+        └── herdr agent prompt ─┘  └─ session log  ◀── turns, final answers, questions
+            ("w1 done, call wait")
 ```
 
-Optional key binding for the board, in `~/.config/herdr/config.toml`:
+## What the main agent sees
 
-```toml
-[[keys.command]]
-key = "prefix+o"
-type = "plugin_action"
-command = "orchd.board"
-description = "orchd board"
-```
-
-From a Mac, attach to the workstation's herdr (`herdr --remote <workstation>`); the plugin, the
-workers and the model all run there.
-
-## Use
-
-```sh
-cd ~/code/project
-orchd run-create --objective "Make calc.py a correct, tested module" --workers 2
-orchd task-create --title "Fix add()" --spec "add(a, b) returns a - b; make it a + b."
-orchd task-create --title "Add mul()" --spec "Add mul(a, b) returning a * b."
-orchd task-create --title "Unit tests" --deps T1,T2 --spec-file tests-spec.md
-orchd check --wait          # or end your turn: orchd types a wake line into your pane
-```
-
-With `--workers N`, orchd opens up to N dsh-tui panes in an `orchd <run>` tab as ready tasks
-appear, and gives each worker its next task with a fresh session (`/new`). Without it, start
-tasks yourself with `orchd worker-start --task T1` or `orchd dispatch --task T1 --to w1`.
-
-The board (`orchd board`, or the `orchd: open board` herdr action) shows tasks, workers, gates and
-the inbox. Keys: `⏎` focus the worker, `v` view task, result, messages and screen, `r` reply,
-`s` send, `R` retry, `x` stop, `c` cancel, `g` gate, `a` auto-dispatch, `m` mark read.
-
-## How a dispatch works
-
-1. orchd writes a brief to `<worker cwd>/.orchd/dispatches/D3.md`. It holds the run objective,
-   the task spec, the reports of the tasks it depends on, gate decisions, earlier attempts and the
-   reporting commands. This is Orca's worker preamble, adapted.
-2. orchd types one line into the worker: read the brief and follow it.
-3. The worker reports with `orchd done --dispatch D3 --outcome succeeded --subject … --body …`,
-   asks with `orchd ask`, or reports a blocker with `orchd escalate`. orchd checks each call
-   against the dispatch ID and the caller's pane, so a stale attempt cannot settle the wrong task.
-4. If the worker ends its turn without reporting, orchd reminds it once, then marks the dispatch
-   `stalled` and tells the coordinator. If the worker exits, the dispatch fails and the task
-   returns to ready. After 3 failed dispatches the task fails for good (circuit breaker).
-
-`.orchd/` is added to the repository's `info/exclude`, so run state never shows in `git status`.
-
-## Orca → orchd
-
-| Orca | orchd |
+| Tool | Does |
 |---|---|
-| `run-create --objective` | `run-create --objective` |
-| `task-create --spec --deps` | `task-create --spec/--spec-file --deps T1,T2` |
-| `task-list --ready`, `task-update` | same |
-| `worker-start --task --worktree current\|new-child` | `worker-start --task --worktree current\|new` |
-| `worker-start --retry-of <dispatch>` | same (reuses the failed worker's workspace) |
-| `dispatch --task --to <terminal>` | `dispatch --task --to w1` |
-| worker `send --type worker_done --outcome` | worker `done --dispatch --outcome` |
-| worker `ask`, coordinator `reply` | same |
-| worker `send --type escalation` | worker `escalate` |
-| worker `task-update --note` | worker `note` |
-| `check [--wait] [--peek] [--all]` | same |
-| `send --to @all/@idle/<handle>` | `send --to @all/@idle/w1/D3` |
-| `gate-create`, `gate-resolve` (first answer kept) | same |
-| `worker-stop`, `worker-read`, `worker-release` | same |
-| coordinator woken on report/ask/stop | wake line typed into the coordinator pane when its agent is idle |
-| — | `--workers N`: auto-dispatch ready tasks to a worker pool |
-| — | reminder nudge before a silent dispatch is marked stalled |
+| `delegate(task, context?, files?, after?, cwd?, isolate?, diff?, share_conversation?, name?)` | Opens a worker pane, starts it on a brief, and returns a handle (`w1`) at once. Several calls run in parallel. |
+| `wait(handles?, all?, timeout_s?)` | Blocks until jobs finish or ask a question. Returns the worker's exact final message, the files it changed, the model and the time. |
+| `reply(handle, text, answers?)` | Answers a worker's question, or starts a follow-up turn in the same worker session. |
+| `status()`, `result(handle, part)`, `cancel(handle)`, `close(handles?)` | List jobs, get the full final message, turn steps or screen, interrupt a turn, close panes. |
 
-## Configuration
+If the main agent ends its turn while workers run, orchd types
+`[orchd] w1 done. Call the orchd wait tool to collect.` into its pane once results are ready and
+it is idle. The agent then collects the results without you doing anything.
 
-See [examples/config.toml](examples/config.toml). The worker command defaults to `dsh-tui`; its
-model comes from `~/.dsh-tui/model.json` (`gateway/qwen4-35b-a3b` here), and orchd warns if a
-worker's screen never shows the expected model.
+## Context sharing and result passing (the token side)
 
-## Known limits
+- **Into the worker:** orchd builds the brief, not the main agent. The brief holds:
+  - the task and the main agent's notes;
+  - the files listed (by path and line count; the worker reads them itself);
+  - the final reports of the jobs named in `after`, handed over directly;
+  - optionally `git diff <ref>`;
+  - by default, a digest of the main agent's recent conversation, taken from its Claude Code transcript. It holds what was said, with no tool output and no thinking.
 
-- Workers that share a checkout can edit the same file at once. Order such tasks with `--deps`,
-  or use `--worktree new` and merge the `orchd/<run>/<worker>` branches yourself.
-- The wake line is typed into the coordinator pane while its agent is idle. If you are typing
-  there at that moment, the texts mix; use `--wake notify` if that bothers you.
-- Timers (re-pressing Enter, treating a vanished worker as exited) run on the next event, or while
-  the board or `orchd check --wait` is open.
-- Built on herdr 0.9.x (protocol 22). A move to herdr-core (`hc`) would need a port of `orchd/herdr.py`.
+  The brief becomes the worker's first prompt, so it's visible in the pane.
+- **Back to the main agent:** only the worker's final message, read exactly from the dsh session log, plus a line of metadata. Long messages are cut (default 4000 chars). `result` has the rest, the turn's steps, or the screen, if the main agent asks.
 
-## Develop
+## How the worker side works (no dsh plugin needed)
+
+dsh-tui 0.21 already has everything required (verified live):
+
+| Need | Used |
+|---|---|
+| Start on a task | `dsh-tui -- "$(cat brief.md)"` in a new herdr pane |
+| Pane → session | `herdr pane process-info` pids ∩ `~/.dsh-tui/inject/servers.json` |
+| Follow-ups | the session's inject socket (`prompt.append` + `prompt.submit`): the message appears in the TUI as if you'd typed it |
+| Done, final answer, files | `~/.dsh/sessions/…/<session>/session.v4.jsonl.zstd`, written per event: `turn/end`, the last assistant text, `edit`/`write`/`apply_patch` calls |
+| Questions | `ask_user_question` calls in the log, with their options; answered with keys in the dialog (arrows for an option, the custom row for free text) and read back from the log |
+| Busy / blocked | dsh-tui's own herdr status reports |
+
+Typing into a pane is left only for answering the question dialog, because the inject socket
+can't reach it.
+
+## Install
+
+Requires Python 3.11+, herdr 0.9.5+, dsh-tui, and `zstd` on PATH.
 
 ```sh
-python3 -m unittest discover -s tests   # state machine against a fake herdr
+ln -s "$PWD/bin/orchd" ~/.local/bin/orchd
+claude mcp add --scope user orchd -- ~/.local/bin/orchd mcp     # Claude Code
+codex mcp add orchd -- ~/.local/bin/orchd mcp                    # Codex
+herdr plugin link "$PWD"                                         # optional: job list pane
 ```
 
-Layout: `orchd/herdr.py` (CLI wrapper), `orchd/store.py` (run file, lock, registry, config),
-`orchd/engine.py` (model and tick), `orchd/brief.py` (worker texts), `orchd/cli.py`,
-`orchd/board.py`, `herdr-plugin.toml`, `skills/orchd/SKILL.md`, `docs/SPEC.md`.
+Run your agent inside herdr, so that `HERDR_PANE_ID` is set and orchd can open panes next to it
+and wake it. `orchd status` lists every session's jobs. `orchd watch` (or the herdr action
+"orchd: job list") keeps the list on screen.
+
+Settings are in `~/.config/orchd/config.toml`; see `examples/config.toml`. Session state is kept in
+`~/.local/state/orchd/` (one file per requester session, so a restarted MCP server picks its jobs
+back up).
+
+## Limits
+
+- **Answering questions types into the dialog.** It's a narrow, verified key sequence, but it is still typing. A small dsh plugin hooked into dsh's `user-questions/request` chain could answer them cleanly instead.
+- **Slash commands can't be injected.** Every job gets a fresh pane and session instead of `/new`, and follow-ups continue that session.
+- **Waking the main agent submits a prompt to its pane.** If you're typing in that pane at that moment, the two can mix. Set `[wake] enabled = false` to rely on `wait` only.
+- **The conversation digest reads Claude Code transcripts only.** Codex parents get no digest yet.
+- **`files` lists only changes made through dsh's edit tools.** Files changed by shell commands aren't included.
+
+## Layout
+
+```
+orchd/mcp.py      MCP server: tools, descriptions, compact output
+orchd/jobs.py     job lifecycle, panes, briefs, wait, wake, state
+orchd/dsh.py      dsh-tui adapter: inject socket, session log, question keys
+orchd/context.py  conversation digest, git diff, worktrees
+orchd/herdr.py    herdr CLI wrapper
+orchd/cli.py      orchd mcp | status | watch
+legacy/v0.1/      the earlier Orca-style coordinator CLI (run/task/dispatch), kept for reference
+```
+
+Tests: `python3 -m unittest tests.test_jobs`

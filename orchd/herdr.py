@@ -50,6 +50,11 @@ class Herdr:
                 return None
             raise
 
+    def pids(self, pane_id: str) -> set[int]:
+        """Process ids in the pane's foreground process group."""
+        res = self._json(["pane", "process-info", "--pane", pane_id])
+        return {p["pid"] for p in res.get("process_info", {}).get("foreground_processes", [])}
+
     def read(self, pane_id: str, source: str = "visible", lines: int | None = None) -> str:
         args = ["pane", "read", pane_id, "--source", source]
         if lines:
@@ -85,8 +90,15 @@ class Herdr:
         self._json(["pane", "send-text", pane_id, text])
         self._json(["pane", "send-keys", pane_id, "enter"])
 
+    def text(self, pane_id: str, text: str) -> None:
+        self._json(["pane", "send-text", pane_id, text])
+
     def keys(self, pane_id: str, *keys: str) -> None:
         self._json(["pane", "send-keys", pane_id, *keys])
+
+    def prompt(self, pane_id: str, text: str) -> None:
+        """Submit a prompt to a built-in agent (claude, codex, ...); herdr refuses self-reported ones."""
+        self._json(["agent", "prompt", pane_id, text])
 
     # -- agents & ui --------------------------------------------------------
 

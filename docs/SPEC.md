@@ -1,75 +1,55 @@
-# orchd — one-page spec
+# orchd v0.2 — one-page spec
 
 ## Goal
 
-Let one coordinator (you, or a coding agent such as Claude Code) split a goal into tasks and have
-**dsh-tui workers in visible herdr panes** carry them out, without typing a long orchestration
-prompt each time. The protocol lives in the tool and in the per-dispatch brief, not in the prompt.
-The model is Orca's orchestration (Run, Task, Dispatch, Message, Decision gate), ported to herdr.
+A main agent (Claude Code or Codex) hands self-contained tasks to local dsh-tui workers in visible
+herdr panes, from inside its own turn, through MCP tools. Context goes to workers and reports come
+back without the main agent spending tokens on transport. That means no relaying of files or
+results, no screen reading, and no CLI output to parse.
 
-## Non-goals (v1)
+## Non-goals
 
-- No web UI, no daemon, no database. State is one JSON file per run.
-- No headless workers. Every worker is an interactive dsh-tui you can watch or take over.
-- No automatic merging of worker branches. Integration stays with the coordinator.
-- No multi-machine scheduling. Workers run where the herdr server runs (jkworkstation);
-  Macs attach as thin clients.
+- No headless workers: every worker is an interactive dsh-tui you can watch or take over.
+- No task planner: the main agent plans. `after` covers ordering between jobs.
+- No automatic merging of `isolate` worktrees.
 
-## Facts this design rests on (verified on herdr 0.9.5 + dsh-tui 0.21.3)
+## Facts this rests on (verified 2026-12-19, herdr 0.9.5, dsh-tui 0.21.3, dsh-core 0.3.0-rc.2)
 
 | Fact | Consequence |
 |---|---|
-| dsh-tui reports its own lifecycle to herdr (`agent: dsh-tui`, idle/working/blocked/done, `completion_seq`) | worker state and turn ends come from `herdr agent list`; no screen scraping |
-| `herdr agent prompt` refuses reported agents (`not an active named agent`) | input goes in with `pane send-text` + `send-keys enter` |
-| `agent rename` works on reported agents | workers get stable names (`<run>-w1`) |
-| `/new` over send-text starts a fresh session; the name is kept | each task after the first starts with a clean context |
-| herdr env (`HERDR_PANE_ID`, pane `--env`) reaches dsh-tui's bash tool | `orchd done/ask` know the caller's pane and run |
-| dsh-tui's question tool shows as `blocked`; typed text + Enter answers it | a local prompt becomes an escalation the coordinator can answer |
-| `~/.dsh-tui/model.json` (`gateway/qwen4-35b-a3b`) outranks the profile | plain `dsh-tui` runs qwen4; orchd only checks the screen |
-| dsh-tui draws on the alternate screen | screen reads use `visible`, not scrollback |
-| plugin `[[events]] on = "pane.agent_status_changed"` fires with `pane_id` + `agent_status` | the run advances on events |
+| herdr `agent prompt` refuses self-reported agents (dsh-tui) | Prompts to workers go through dsh-tui's inject socket |
+| dsh-tui serves `~/.dsh-tui/inject/<session>.sock` (prompt.append, prompt.submit) and lists pid/session/cwd/socket in `servers.json` | Follow-ups are submitted into the visible session; pane → session via pane pids |
+| The inject socket ignores the home screen and runs no slash commands | Each job starts with `dsh-tui -- "<brief>"`; there is no `/new` |
+| The session log `session.v4.jsonl.zstd` is written per event and readable live | Completion = `turn/end`; final answer = the last assistant text of the turn; files = edit/write/apply_patch calls |
+| Questions are `ask_user_question` tool calls with structured options; herdr shows `blocked` | Questions reach the main agent with their options. Answers are keys in the dialog: arrows for an option, the custom row for free text. Typed text on an option row is recorded as that option plus the text, so it isn't used |
+| dsh-tui's "never ask for approval" policy line makes small models think questions are banned | The brief states that questions are still allowed |
+| herdr `agent prompt` works on Claude/Codex panes; Claude Code exports `CLAUDE_CODE_SESSION_ID` and `HERDR_PANE_ID` to MCP servers | Wake by prompt; the conversation digest comes from `~/.claude/projects/*/<session>.jsonl` |
 
-## Data model (`<repo>/.orchd/run.json`)
+## Data model
 
-- **Run**: name, objective, root, herdr workspace, coordinator pane and wake mode, auto-dispatch.
-- **Task** `T1…`: title, spec, deps, optional pinned worker, status
-  `pending | ready | dispatched | completed | failed | blocked | cancelled`, result, note.
-- **Dispatch** `D1…`: one attempt of a task on one worker. Status
-  `queued → sent → active → (asked | escalated | stalled) → succeeded | failed | stopped`.
-  The dispatch ID fences completion authority.
-- **Worker** `w1…`: pane, cwd (the checkout or its own worktree), state
-  `starting | idle | busy | gone | released`, current dispatch, outbox.
-- **Message** `M1…`: coordinator inbox. `worker_done`, `question`, `escalation`, `stalled`,
-  `dispatch_failed`, `worker_failed`, `run_complete` (these wake the coordinator), `warning`.
-- **Gate** `G1…`: a coordinator decision that blocks a task until resolved; first answer kept.
+One Manager per MCP server process (= one requester session). Its state is saved in
+`~/.local/state/orchd/sessions/<session>.json`, and a restarted server reloads it.
 
-## Worker protocol
+Job: `id` (w1…), `task`, `context`, `files`, `after`, `cwd`, `branch?`, `status`, `pane`, `tab`,
+`session`, `socket`, `target` (the turn being awaited), `result` {turn, final, reason, model, files,
+tool_calls, seconds}, `question` {call, questions}, `delivered`, `error`, `brief`.
 
-The dispatch prompt is one line pointing at `<cwd>/.orchd/dispatches/D3.md`. The brief holds the
-objective, the task, the reports of its dependencies, gate decisions, earlier attempts and the
-commands: `orchd ask` (then end the turn), `orchd escalate` (then end the turn), `orchd note`,
-and exactly one `orchd done --dispatch D3 --outcome succeeded|failed --subject … --body …`.
+Status: `queued → starting → working ⇄ question → done → (reply) working … → closed`. A job can
+also end `failed` (start timeout, pane closed, worker exited, dependency failed) or `cancelled`.
 
-## Engine (`tick`, idempotent, under a file lock)
+## Monitor (every 1.5 s, while any job is open)
 
-1. Workers: `starting` → `idle` when herdr shows the agent ready (rename, model check);
-   vanished agent → `gone`.
-2. Dispatches: working → `active`; blocked at a local prompt → escalation; turn ended without a
-   report → one nudge, then `stalled`; no activity after the prompt → press Enter once;
-   worker gone → `failed`, task back to ready until 3 failures trip the breaker.
-3. Tasks: ready when all deps are completed and no gate is open.
-4. Deliver queued replies and messages to idle workers.
-5. Auto-dispatch (if on): give ready tasks to idle workers, spawning up to N.
-6. Send queued dispatches to idle workers (`/new` first for a reused worker).
-7. Announce `run_complete` once per settled state.
-8. Wake the coordinator (typed line when its agent is idle, or a notification).
+1. **starting:** match pane pids to an inject record, giving the session and socket. Rename the pane `orchd-<id>`. Fail after `start_timeout_s`.
+2. **pane or agent gone for more than 6 s:** the job fails, with the screen tail when the worker exited.
+3. **Fold the session log into turns:**
+   - a pending question becomes `question`;
+   - an ended turn at or after `target` becomes `done` with its result (`cancelled` if an interrupt was requested);
+   - a new turn started by hand in a done pane becomes `working` again.
+4. **queued:** start the job once its dependencies are done and fewer than `max_live` panes are open. If no slot is free, first close the oldest collected job's pane.
+5. **wake:** wait `delay_s` after the first new result. Then, if nobody is in `wait` and the requester pane is idle, `agent prompt` it once per set of results. A requester that isn't an agent gets a herdr notification instead.
 
-`tick` runs from the herdr event hook, the board, `check --wait`, and after every CLI call.
+## Done when (met 2026-12-19)
 
-## Done when (met on 2026-12-19)
-
-- A 3-task DAG (two parallel tasks, one dependent) ran on two qwen4 workers with auto-dispatch;
-  every task reported through `orchd done`; the dependent task's brief carried both reports;
-  the resulting tests passed. A woken dsh-tui coordinator ran `check` and closed out the run.
-- A hook-driven run (no polling loop) handled a worker question → coordinator reply → worker
-  implemented the answer, and a gate that held a task until it was resolved.
+- From a real Claude Code session in herdr: `delegate` → the agent ends its turn → the worker finishes → orchd wakes it → `wait` → a correct one-line summary.
+- Scripted MCP client: parallel jobs, `after` handoff of a report into the next brief, a follow-up turn in the same session, `result part=turn`, and two questions in one dialog (an option and free text) recorded correctly.
+- 30 unit tests: `python3 -m unittest tests.test_jobs`.
