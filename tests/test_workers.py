@@ -10,7 +10,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from orchmcp import mcp, workers  # noqa: E402
+from orchmcp import mcp, prompt, workers  # noqa: E402
 from orchmcp.config import load_config  # noqa: E402
 from orchmcp.herdr import HerdrError  # noqa: E402
 from orchmcp.jobs import JobError  # noqa: E402
@@ -462,6 +462,110 @@ class Common(Agents):
         self.assertEqual(job["status"], "starting")
         self.finish(job, "ok")
         self.assertEqual(self.got(job)["status"], "done")
+
+    def stop_at(self, job, *screens):
+        """The job's agent shows a menu that keys work on; Enter goes on to the next one, or lets the agent run."""
+        shown = [list(s) for s in screens]
+
+        def draw():
+            if shown:
+                title, options, at = shown[0]
+                self.h.screen = f" {title}\n\n" + "\n".join(f" {'❯' if i == at else ' '} {o}" for i, o in enumerate(options)) + "\n\n enter to confirm"
+            else:
+                self.h.screen = "working on it"
+            self.state(job["pane"], "blocked" if shown else "working")
+
+        def keys(p, *ks):
+            self.h.calls.append(("keys", p, *ks))
+            for k in ks:
+                if k == "enter":
+                    self.chosen.append(shown[0][1][shown[0][2]])
+                    shown.pop(0)
+                else:
+                    shown[0][2] = (shown[0][2] + (1 if k == "down" else -1)) % len(shown[0][1])
+            draw()
+        self.chosen, self.h.keys = [], keys
+        draw()
+        self.block(job)
+
+    def block(self, job):
+        self.m.tick()
+        self.clock.t += 4
+        self.assertEqual(self.got(job)["status"], "blocked")
+
+    TRUST = ("Trust this folder? /code/app", ["No, exit", "Yes, I trust this folder"], 0)
+
+    def test_the_users_choice_is_passed_on(self):
+        job, _ = self.start("pi")
+        self.stop_at(job, self.TRUST, ("Do you want to proceed?", ["1. Yes", "2. Yes, and don't ask again", "3. No (esc)"], 2))
+        v = self.m.answer_prompt(job["id"], "yes, I trust this folder")
+        self.assertEqual((self.chosen, v["prompt_answer"], v["status"]), (["Yes, I trust this folder"], "Yes, I trust this folder", "starting"))
+        self.block(job)  # the next prompt is news
+        self.assertIn("Do you want to proceed?", job["screen"])
+        self.assertIn("chosen in its prompt: 1. Yes. Call wait.", mcp.call_tool(self.m, "answer_prompt", {"handle": job["id"], "choice": "1"}))
+        self.assertEqual(self.chosen[1:], ["1. Yes"])
+        self.finish(job, "ok")
+        self.assertEqual(self.got(job)["final"], "ok")
+
+    def test_nothing_is_chosen_unless_it_is_certain(self):
+        job, _ = self.start("claude")
+        with self.assertRaisesRegex(JobError, "not stopped at a prompt"):
+            self.m.answer_prompt(job["id"], "Yes")
+        self.stop_at(job, self.TRUST)
+        for vague in ("yes", "1", "2", "trust", ""):  # it shows no numbers
+            with self.assertRaisesRegex(JobError, "not one of the options.*No, exit | Yes, I trust this folder"):
+                self.m.answer_prompt(job["id"], vague)
+        real, self.h.keys = self.h.keys, lambda *a: None  # the cursor does not move
+        with mock.patch("orchmcp.dsh.time.sleep"), mock.patch("orchmcp.dsh.time.time", side_effect=range(1000)):
+            with self.assertRaisesRegex(JobError, "nothing was chosen"):
+                self.m.answer_prompt(job["id"], "Yes, I trust this folder")
+        self.h.keys = real
+        self.h.screen = self.h.screen.replace("/code/app", "/code/other")
+        with self.assertRaisesRegex(JobError, "(?s)nothing was sent.*/code/other"):
+            self.m.answer_prompt(job["id"], "Yes, I trust this folder")
+        self.h.screen = "Allow? [y/N]"
+        job["screen"] = self.h.screen
+        with self.assertRaisesRegex(JobError, "can't make out the options"):
+            self.m.answer_prompt(job["id"], "y")
+        self.assertEqual((self.chosen, job["status"]), ([], "blocked"))
+
+    def test_declining_leaves_the_old_menu_on_the_screen(self):
+        job, _ = self.start("claude")
+        self.stop_at(job, self.TRUST)
+
+        def keys(p, *ks):
+            self.chosen += ks
+            self.h.screen += "\nClaude Code didn't start because this folder isn't trusted.\n$"
+        self.h.keys = keys
+        v = self.m.answer_prompt(job["id"], "No, exit")
+        self.assertEqual((self.chosen, v["prompt_answer"], job["status"]), (["enter"], "No, exit", "starting"))
+
+    def test_enter_that_does_nothing_is_reported(self):
+        job, _ = self.start("claude")
+        self.stop_at(job, self.TRUST)
+        self.h.keys = lambda *a: None
+        with mock.patch("orchmcp.dsh.time.sleep"), mock.patch("orchmcp.dsh.time.time", side_effect=range(1000)):
+            with self.assertRaisesRegex(JobError, "still there after choosing 'No, exit'"):
+                self.m.answer_prompt(job["id"], "No, exit")
+        self.assertEqual(job["status"], "blocked")
+
+    def test_menus_of_real_agents(self):
+        claude = ("$ claude\n────\n Trust this folder?\n\n /tmp/x\n\n Files here can run code without asking.\n\n"
+                  " ❯ No, exit\n   Yes, I trust this folder\n\n enter to confirm · esc to cancel\n")
+        self.assertEqual(prompt.menu(claude), ([prompt.Option("No, exit"), prompt.Option("Yes, I trust this folder")], 0))
+        codex = ("  Update available · 0.177.4 → 0.179.0\n\n› 1. Update now (runs `npm install -g @openai/codex`)\n  2. Skip\n"
+                 "  3. Skip until next version\n\n  enter continue · esc skip\n")
+        options, at = prompt.menu(codex)
+        self.assertEqual((at, [prompt.pick(options, c) for c in ("2", "skip", "3. Skip until next version")]), (0, [1, 1, 2]))
+        boxed = ("│ Run this command?              │\n│   1. Yes (y)                   │\n│ ❯ 2. Yes, and don't ask again  │\n"
+                 "│      for: npm test             │\n│   3. No (esc)                  │\n╰────╯")
+        options, at = prompt.menu(boxed)
+        self.assertEqual((at, [str(o) for o in options]), (1, ["1. Yes (y)", "2. Yes, and don't ask again for: npm test", "3. No (esc)"]))
+        self.assertEqual([prompt.pick(options, c) for c in ("yes", "Yes, and don't ask again for: npm test", "no")], [0, 1, 2])
+        for none in ("", "> No\n  Yes", "❯ \n", "› Ask Codex to do anything\n"):
+            self.assertIsNone(prompt.menu(none), none)
+        self.assertTrue(prompt.same(claude, claude.replace(" ❯ No", "   No").replace("   Yes", " ❯ Yes")))
+        self.assertFalse(prompt.same("", ""))
 
     def test_roles(self):
         self.cfg["roles"]["reviewer"].update(agent="codex", effort="high")

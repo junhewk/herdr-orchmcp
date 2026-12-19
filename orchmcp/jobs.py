@@ -19,10 +19,10 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import context, dsh, workers
+from . import context, dsh, prompt, workers
 from .config import STATE_DIR, load_config
 from .herdr import Herdr, HerdrError
-from .machines import DROP_S, HAND_OVER_S, HAND_OVER_TRIES, JobError, Link, Unreachable, hostname, known, machine_id, pick
+from .machines import DROP_S, HAND_OVER_S, HAND_OVER_TRIES, UPDATE, JobError, Link, Unreachable, hostname, known, machine_id, pick
 
 LIVE = ("starting", "working", "blocked", "question", "done", "failed", "cancelled")  # may hold a pane
 RUNNING = ("queued", "starting", "working", "blocked")
@@ -33,6 +33,7 @@ FOLLOWED = ("starting", "working", "blocked", "question", "done", *RESTING)
 # no contact, that it must still be closed there. `news` counts reports, so that two alike aren't taken for one.
 FAR = {"machine": None, "via": None, "offered": False, "sent": False, "away": None, "tries": 0, "drop": False, "news": 0, "unseen": False}
 BLOCKED_AFTER_S = 3  # a prompt that stays up this long is waiting for the user
+PROMPT_LINES = 15  # of the screen, shown with such a prompt
 CANCEL_SETTLE_S = 8  # an interrupted agent that recorded no end of its turn, and sits idle this long, has stopped
 INLINE_BRIEF_MAX = 100_000  # bytes; one argv string may not exceed 128 KiB on Linux
 
@@ -319,10 +320,60 @@ class Manager:
                 self._save()
                 return self.view(job)
             if st == "blocked":
-                raise JobError(f"{jid} is stopped at a prompt in its pane {job['pane']} that only the user should answer there")
+                raise JobError(f"{jid} is stopped at a prompt that is the user's to answer: in its pane {job['pane']}, or by telling you"
+                               " what to choose, which you pass on with answer_prompt")
             if st in ("working", "starting", "queued"):
                 raise JobError(f"{jid} is {st}; wait for it (or cancel it) before sending a follow-up")
             raise JobError(f"{jid} is {st}; delegate a new job instead")
+
+    def answer_prompt(self, jid: str, choice: str) -> dict:
+        """Choose an option in the prompt a blocked job shows. It is the user's choice; the requester only passes it on."""
+        if self._get(jid)["machine"]:
+            return self._far(jid, "answer_prompt", choice=choice)
+        with self.lock:
+            job = self._get(jid)
+            if job["status"] != "blocked":
+                raise JobError(f"{jid} is {job['status']}, not stopped at a prompt")
+            pane, shown = job["pane"], self._screen_tail(job, PROMPT_LINES)
+            if not prompt.same(shown, job["screen"]):  # what the user agreed to is not what is there now
+                job["screen"] = shown
+                self._save()
+                raise JobError(f"nothing was sent: {jid} no longer shows the prompt the user answered. Its screen now:\n{shown}\n"
+                               "If that is another prompt, ask the user about it")
+            found = prompt.menu(self.h.read(pane))
+            if not found:
+                raise JobError(f"orchmcp can't make out the options of this prompt; the user has to answer it in pane {pane}")
+            options, at = found
+            try:
+                target = prompt.pick(options, choice)
+            except ValueError as e:
+                raise JobError(str(e)) from None
+
+            def look():
+                now = prompt.menu(self.h.read(pane))
+                return now if now and now[0] == options else None
+            for _ in range(len(options)):
+                if at == target:
+                    break
+                self.h.keys(pane, "down" if target > at else "up")
+                moved = dsh.wait_for(lambda: (look() or (None, at))[1] != at and look(), 2, 0.1)
+                if not moved:
+                    break
+                at = moved[1]
+            if at != target:
+                raise JobError(f"nothing was chosen: the cursor did not get to {str(options[target])!r}; the user has to answer it in pane {pane}")
+            self.h.keys(pane, "enter")
+            # Not "the menu is gone": an agent that exits leaves it on the screen, above what comes next.
+            if not dsh.wait_for(lambda: not prompt.same(self._screen_tail(job, PROMPT_LINES), shown), 5, 0.1):
+                raise JobError(f"the prompt is still there after choosing {str(options[target])!r}; the user should look at pane {pane}")
+            self._unblock(job)
+            self._save()
+            self.changed.notify_all()
+            return {**self.view(job), "prompt_answer": str(options[target])}
+
+    def _unblock(self, job: dict) -> None:
+        job.update(status=job["was"], screen=None, delivered=job.get("was_delivered", False), blocked_since=None,
+                   start_from=self.clock())
 
     def cancel(self, jid: str) -> dict:
         with self.lock:
@@ -502,14 +553,20 @@ class Manager:
         try:
             r = self._link(job["machine"]).on_job(job, verb, **args)
         except Unreachable as e:
+            if verb == "answer_prompt":
+                raise Unreachable(f"{e}. Call wait to see whether the prompt is still there") from None
             raise Unreachable(f"{e}. " + ("The reply may have arrived all the same; sending the same one again is safe" if verb == "reply" else "Try again later")) from None
+        except JobError as e:
+            if str(e).startswith("unknown request"):
+                raise JobError(f"the orchmcp on {job['machine']} is too old for this; on that machine, run: {UPDATE}") from None
+            raise
         with self.lock:
             if verb == "reply":
                 job.update(started=self.clock(), unsure=None)
                 self._save()
             v = self.view(job)
         self._kick(job["machine"])
-        return {**v, **{k: r[k] for k in ("recorded_answer", "error") if k in r}}
+        return {**v, **{k: r[k] for k in ("recorded_answer", "prompt_answer", "error") if k in r}}
 
     def introduction(self) -> dict:
         key = re.sub(r"[^A-Za-z0-9._-]", "-", self.state_path.stem)  # parent.key may change later, for Codex
@@ -751,14 +808,13 @@ class Manager:
                 job["blocked_since"] = job.get("blocked_since") or now
                 if now - job["blocked_since"] < BLOCKED_AFTER_S:
                     return False
-                job.update(status="blocked", was=st, was_delivered=job["delivered"], delivered=False, screen=self._screen_tail(job, 15))
+                job.update(status="blocked", was=st, was_delivered=job["delivered"], delivered=False, screen=self._screen_tail(job, PROMPT_LINES))
                 return True
             if state == "blocked":
                 return False
             job["blocked_since"] = None
             if st == "blocked":  # answered, or the pane is gone
-                st = job["was"]
-                job.update(status=st, screen=None, delivered=job.get("was_delivered", False), start_from=now)
+                self._unblock(job)
                 return True
         if st == "starting":
             try:
@@ -872,7 +928,7 @@ class Manager:
         if parent and parent.get("agent_status") in ("working", "blocked"):
             return  # try again once it settles
         running = sum(1 for j in self.jobs.values() if j["status"] in RUNNING)
-        parts = [f"{j['id']} " + ({"question": "has a question", "blocked": "is stopped at a prompt only the user should answer, in its pane", "closed": "done"}.get(j["status"], j["status"]))
+        parts = [f"{j['id']} " + ({"question": "has a question", "blocked": "is stopped at a prompt for the user", "closed": "done"}.get(j["status"], j["status"]))
                  + (f" on {j['machine']}" if j["machine"] else "") for j in pending]
         text = (f"[orchmcp] {', '.join(parts)}" + (f" ({running} still running)" if running else "")
                 + ". Call the orchmcp wait tool to collect.")

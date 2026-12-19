@@ -35,7 +35,7 @@ class Host:
     def handle(self, msg: dict) -> dict:
         try:
             verb, args = msg["verb"], msg.get("args") or {}
-            if verb not in ("hello", "check", "delegate", "poll", "reply", "cancel", "close", "result"):
+            if verb not in ("hello", "check", "delegate", "poll", "reply", "answer_prompt", "cancel", "close", "result"):
                 raise JobError(f"unknown request {verb!r}")
             if verb != "hello" and not self.m:
                 raise JobError("say hello first")
@@ -85,6 +85,10 @@ class Host:
             job["replied"] = before
             raise
         return {"job": self._show(self.m.jobs[id]), **{k: v[k] for k in ("recorded_answer", "error") if k in v}}
+
+    def answer_prompt(self, id: str, choice: str) -> dict:
+        v = self.m.answer_prompt(id, choice)
+        return {"job": self._show(self.m.jobs[id]), "prompt_answer": v["prompt_answer"]}
 
     def cancel(self, id: str) -> dict:
         self.m.cancel(id)

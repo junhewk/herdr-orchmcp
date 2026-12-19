@@ -28,7 +28,7 @@ Claude Code / Codex ──MCP──▶ orchmcp ──herdr──▶ worker panes
 - **In parallel or in order.** Jobs run side by side, or one gets the reports of those before it.
 - **It comes back to you.** Workers can ask questions, and a main agent that has stopped is woken when results are ready.
 
-orchmcp never answers a prompt that is yours (trust a folder, allow a command), and workers can't start workers.
+A prompt that is yours (trust a folder, allow a command) waits for you; orchmcp only passes on what you choose. Workers can't start workers.
 
 ## Requirements
 
@@ -88,7 +88,7 @@ The first six were tested live, as was the report-file way, but `agy` itself has
   ```
 - **Cost:** each agent uses the model it is set up with: your own plan, your API key, or a local model.
 - **Permissions:** agents run with your own settings. The exceptions are Claude Code, which gets `--permission-mode auto`, and `agy`, which gets `--mode accept-edits`. Change either in `args`.
-- **Prompts that are yours to answer** (trust this folder, allow this command): the job becomes `blocked` and the main agent tells you which pane. Codex and Claude Code ask about a folder the first time they run in it.
+- **Prompts that are yours to answer** (trust this folder, allow this command): the job becomes `blocked` and the main agent shows you the prompt. Answer it in the pane, or tell the main agent what to choose (*"yes, trust it"*) and it passes that on, also to another machine (both need orchmcp 0.7.2). Nothing is sent if the prompt has changed in the meantime. If your main agent asks before it uses `answer_prompt`, keep it that way: orchmcp can't tell whether the choice was really yours. Codex and Claude Code ask about a folder the first time they run in it.
 - **Hermes** doesn't tell MCP servers that they run inside a worker, so don't add orchmcp to Hermes.
 
 ### dsh-tui
@@ -142,7 +142,7 @@ laptop:   Claude Code / Codex ─▶ orchmcp ─▶ panes on the laptop
 3. Check them: `orchmcp machines`
 
    ```
-   workbox: ready; orchmcp 0.7.1; agents: claude, codex, opencode
+   workbox: ready; orchmcp 0.7.2; agents: claude, codex, opencode
    ```
 
 Then ask for it (*"on workbox"*), or give a role a home of its own: `[roles.reviewer]` `machine = "workbox"`.
@@ -165,6 +165,7 @@ What your main agent sees:
 | `delegate(task, agent?, machine?, role?, model?, effort?, context?, files?, after?, cwd?, isolate?, diff?, share_conversation?, name?)` | Opens a pane, starts the agent on a brief, and returns a handle (`w1`) at once. Several calls run in parallel. |
 | `wait(handles?, all?, timeout_s?)` | Blocks until jobs finish, ask a question, or stop at a prompt. Returns the worker's exact final message, the files it changed, the model and the time. |
 | `reply(handle, text, answers?)` | Answers a worker's question, or starts a follow-up turn in the same session. |
+| `answer_prompt(handle, choice)` | Passes on the option you chose in a prompt of the worker's agent, such as trusting a folder. |
 | `status()`, `result(handle, part)`, `cancel(handle)`, `close(handles?)` | List jobs, get the full final message, turn steps or screen, interrupt a turn, close panes. |
 
 And for you, in a terminal:
@@ -217,7 +218,7 @@ The design, and the facts about each agent it rests on, are in [docs/SPEC.md](do
 - **`stream did not contain valid UTF-8` at "Install this plugin?"** A half-deleted non-Latin letter does that. Add `--yes`.
 - **The main agent has no orchmcp tools.** Start a new session, or reconnect with `/mcp` in Claude Code. `~/.local/bin/orchmcp setup` says what is registered; herdr only shows that output when an install fails.
 - **`orchmcp: command not found`.** `~/.local/bin` isn't on your PATH, as on a new Mac. The agents don't need it; type the full path yourself.
-- **A job is `blocked`.** Its agent asks something only you should answer. Answer it in the pane.
+- **A job is `blocked`.** Its agent asks something only you should answer. Answer it in the pane, or tell your main agent what to choose. It can do that for the menus of Claude Code and Codex; others need you in the pane.
 - **Workers open in the wrong place, or the main agent isn't woken.** It has to run inside herdr, so that `HERDR_PANE_ID` is set.
 - **Codex ends `wait` early, or can't reach herdr or other machines.** Its entry in `~/.codex/config.toml` needs the `env_vars` and the 31-minute limit that `orchmcp setup` writes. Setup names any variables that are missing from an entry you changed.
 
@@ -248,6 +249,7 @@ Session state is kept in
 orchmcp/mcp.py       MCP server: tools, descriptions, compact output
 orchmcp/jobs.py      job lifecycle, panes, briefs, wait, wake, state
 orchmcp/workers.py   Codex, Claude Code, pi, OpenCode, Hermes, and any other herdr agent as workers
+orchmcp/prompt.py    reads the options of a prompt off the screen
 orchmcp/machines.py  other machines: the SSH connection, and keeping our copies of their jobs current
 orchmcp/host.py      `orchmcp host`: the other end of it
 orchmcp/dsh.py       dsh-tui adapter: inject socket, session log, question keys

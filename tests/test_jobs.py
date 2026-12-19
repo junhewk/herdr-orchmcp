@@ -735,7 +735,7 @@ class Protocol(Base):
         msgs = [json.loads(l) for l in out.getvalue().splitlines()]
         self.assertEqual(msgs[0]["result"]["protocolVersion"], "2025-06-18")
         self.assertEqual([t["name"] for t in msgs[1]["result"]["tools"]],
-                         ["delegate", "wait", "reply", "status", "result", "cancel", "close"])
+                         ["delegate", "wait", "reply", "answer_prompt", "status", "result", "cancel", "close"])
         self.assertEqual(msgs[2]["error"]["code"], -32601)
 
     def test_tool_call_round_trip(self):

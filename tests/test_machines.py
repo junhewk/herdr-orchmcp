@@ -140,7 +140,7 @@ class Flow(Far):
         self.clock.t += 5
         self.step()
         text = mcp.fmt_job(self.collect(c)[0])
-        self.assertIn("on box:", text)
+        self.assertIn("in pane w1:p3 on box or through you (answer_prompt):", text)
         self.assertIn("worker screen", text)
 
     def test_reports_cross_between_machines(self):
@@ -309,6 +309,35 @@ class Trouble(Far):
                                                "arguments": json.dumps({"questions": [{"question": "And the name?"}]})}}]
         self.step()
         self.assertEqual(self.collect()[0]["questions"][0]["question"], "And the name?")
+
+    def test_the_users_choice_goes_to_the_other_machine(self):
+        jid = self.far(agent="codex")
+        self.step()
+        job = self.box.jobs[jid]
+        self.box_h.screen = " Trust it?\n\n › 1. Yes, continue\n   2. No, quit"
+        self.box_h.agent_state[job["pane"]] = {"pane_id": job["pane"], "agent_status": "blocked"}
+        self.step()
+        self.clock.t += 4
+        self.step()
+        self.step()
+        self.assertEqual(self.m.jobs[jid]["status"], "blocked")
+        with self.assertRaisesRegex(JobError, "1. Yes, continue | 2. No, quit"):
+            self.m.answer_prompt(jid, "ok")
+
+        def keys(p, *k):
+            self.box_h.calls.append(("keys", p, *k))
+            self.box_h.screen = "working"
+        self.box_h.keys = keys
+        v = self.m.answer_prompt(jid, "Yes, continue")
+        self.assertEqual((v["prompt_answer"], self.m.jobs[jid]["status"]), ("1. Yes, continue", "starting"))
+        self.assertEqual([c for c in self.box_h.calls if c[0] == "keys"], [("keys", job["pane"], "enter")])
+
+    def test_an_older_orchmcp_there_is_named_as_the_reason(self):
+        jid = self.far(agent="codex")
+        self.step()
+        with mock.patch.object(self.link, "on_job", side_effect=JobError("unknown request 'answer_prompt'")):
+            with self.assertRaisesRegex(JobError, "on box is too old for this; on that machine, run: herdr plugin update orchmcp"):
+                self.m.answer_prompt(jid, "Yes")
 
     def test_a_second_blocked_prompt_is_not_taken_for_the_first(self):
         jid = self.far(agent="codex")

@@ -12,7 +12,7 @@ results, no screen reading, and no CLI output to parse.
 - No headless workers: every worker is an interactive session you can watch or take over.
 - No scheduler: the main agent decides what runs, or asks a planner. `after` covers ordering between jobs.
 - No nesting: orchmcp has no tools inside its own workers (`ORCHMCP_JOB`; for Codex passed with `-c`, as it hides the environment).
-- No answering prompts that are the user's (trust, permissions).
+- No deciding prompts that are the user's (trust, permissions). `answer_prompt` only passes on what the user chose.
 - No automatic merging of `isolate` worktrees.
 - No copying of files between machines: that is git's job.
 
@@ -25,6 +25,7 @@ results, no screen reading, and no CLI output to parse.
 | The inject socket ignores the home screen and runs no slash commands | Each job starts with `dsh-tui -- "<brief>"`; there is no `/new` |
 | The session log `session.v4.jsonl.zstd` is written per event and readable live | Completion = `turn/end`; final answer = the last assistant text of the turn; files = edit/write/apply_patch calls |
 | Questions are `ask_user_question` tool calls with structured options; herdr shows `blocked` | Questions reach the main agent with their options. Answers are keys in the dialog: arrows for an option, the custom row for free text. Typed text on an option row is recorded as that option plus the text, so it isn't used |
+| Claude Code and Codex mark the selected option with `❯` or `›`. Claude Code's folder prompt has no numbers and starts on "No, exit"; Codex's have numbers | `answer_prompt` takes an option's whole text, or the number shown. It moves the cursor, and presses Enter only once the screen shows it there. If the screen isn't the one the requester was shown, nothing is sent |
 | dsh keeps the default model in a profile. The `dsh-tui` launcher only opens its own; `dsh --profile <name>` opens any | For dsh, `model` is a profile that has dsh-tui's bundle. A job with one starts as `dsh --profile <name> -- "<brief>"` |
 | dsh-tui's "never ask for approval" policy line makes small models think questions are banned | The brief states that questions are still allowed |
 | herdr `agent prompt` works on Claude/Codex panes; Claude Code exports `CLAUDE_CODE_SESSION_ID` and `HERDR_PANE_ID` to MCP servers | Wake by prompt; the conversation digest comes from `~/.claude/projects/*/<session>.jsonl` |
@@ -114,4 +115,5 @@ registration or a file of that name that isn't ours stays as it is.
 - v0.6, from one Linux machine to another over real SSH: a Codex job there, its report used by a local dsh job, a follow-up through a killed connection, a result collected by a restarted requester, cancel, close, and Claude Code stopping at its trust prompt there.
 - v0.7: no built-in default agent.
 - v0.7.1: for dsh, `model` chooses the profile; machines tell each other which they have. The dsh plugin of v0.3 (dsh-orchmcp) is gone: typed answers and the session log do. Run on a Mac (macOS 27, Python 3.9.6): the unit tests, jobs there with Claude Code, Codex and Hermes, and dsh jobs on a Linux machine with a profile, a question answered by typing, and a follow-up.
-- 105 unit tests: `python3 -m unittest tests.test_jobs tests.test_workers tests.test_machines`.
+- v0.7.2: `answer_prompt`. Claude Code's folder prompt accepted on Linux, on a Mac, and from the Mac on the Linux machine, and declined on Linux; a command allowed in Claude Code and in Codex.
+- 112 unit tests: `python3 -m unittest tests.test_jobs tests.test_workers tests.test_machines`.
