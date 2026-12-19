@@ -32,10 +32,10 @@ it is idle. The agent then collects the results without you doing anything.
   - the files listed (by path and line count; the worker reads them itself);
   - the final reports of the jobs named in `after`, handed over directly;
   - optionally `git diff <ref>`;
-  - by default, a digest of the main agent's recent conversation, taken from its Claude Code transcript. It holds what was said, with no tool output and no thinking.
+  - by default, a digest of the main agent's recent conversation, taken from its Claude Code or Codex transcript. It holds what was said, with no tool output and no thinking.
 
   The brief becomes the worker's first prompt, so it's visible in the pane.
-- **Back to the main agent:** only the worker's final message, read exactly from the dsh session log, plus a line of metadata. Long messages are cut (default 4000 chars). `result` has the rest, the turn's steps, or the screen, if the main agent asks.
+- **Back to the main agent:** only the worker's final message, word for word, plus a line of metadata. Long messages are cut (default 4000 chars). `result` has the rest, the turn's steps, or the screen, if the main agent asks.
 
 ## How the worker side works
 
@@ -46,12 +46,14 @@ dsh-tui 0.21 already has nearly everything required (verified live):
 | Start on a task | `dsh-tui -- "$(cat brief.md)"` in a new herdr pane |
 | Pane → session | `herdr pane process-info` pids ∩ `~/.dsh-tui/inject/servers.json` |
 | Follow-ups | the session's inject socket (`prompt.append` + `prompt.submit`): the message appears in the TUI as if you'd typed it |
-| Done, final answer, files | `~/.dsh/sessions/…/<session>/session.v4.jsonl.zstd`, written per event: `turn/end`, the last assistant text, `edit`/`write`/`apply_patch` calls |
+| Done, final answer, files | the session's events, from the plugin when it is there, otherwise from `~/.dsh/sessions/…/<session>/session.v4.jsonl.zstd`, written per event: `turn/end`, the last assistant text, `edit`/`write`/`apply_patch` calls |
 | Questions | `ask_user_question` calls in the log, with their options; answered through the optional [dsh-orchmcp](https://github.com/junhewk/dsh-orchmcp) plugin, or with keys in the dialog (arrows for an option, the custom row for free text), and read back from the log |
 | Busy / blocked | dsh-tui's own herdr status reports |
 
-The inject socket can't reach the question dialog. With the plugin, answers go over a socket of its
-own, the dialog stays open for you too, and the first answer wins. Without it, orchmcp types the answer.
+The optional plugin gives each worker a socket of its own for the two things dsh-tui has no interface for:
+
+- **Questions.** The inject socket can't reach the question dialog. With the plugin, orchmcp answers directly, the dialog stays open for you too, and the first answer wins. Without it, orchmcp types the answer.
+- **Turn results.** The plugin hands over the session's events. Without it, orchmcp reads dsh's log file, whose place and format can change between dsh versions.
 
 ## Install
 
@@ -62,7 +64,16 @@ ln -s "$PWD/bin/orchmcp" ~/.local/bin/orchmcp
 claude mcp add --scope user orchmcp -- ~/.local/bin/orchmcp mcp     # Claude Code
 codex mcp add orchmcp -- ~/.local/bin/orchmcp mcp                    # Codex
 herdr plugin link "$PWD"                                         # optional: job list pane
-git clone https://github.com/junhewk/dsh-orchmcp.git ../dsh-orchmcp   # optional: answer questions without typing
+git clone https://github.com/junhewk/dsh-orchmcp.git ../dsh-orchmcp   # optional: the worker plugin
+```
+
+Codex gives MCP servers a trimmed environment and its own time limit, so also add these two lines under
+`[mcp_servers.orchmcp]` in `~/.codex/config.toml`:
+
+```toml
+# how to reach herdr, where to open panes, and which pane to wake
+env_vars = ["HERDR_PANE_ID", "HERDR_WORKSPACE_ID", "HERDR_SOCKET_PATH"]
+tool_timeout_sec = 1860   # `wait` can block for up to 30 minutes
 ```
 
 Run your agent inside herdr, so that `HERDR_PANE_ID` is set and orchmcp can open panes next to it
@@ -78,7 +89,6 @@ back up).
 - **Without dsh-orchmcp, answering a question types into its dialog.** It's a narrow, verified key sequence, but it is still typing, and several options of a multi-select question are recorded as free text.
 - **Slash commands can't be injected.** Every job gets a fresh pane and session instead of `/new`, and follow-ups continue that session.
 - **Waking the main agent submits a prompt to its pane.** If you're typing in that pane at that moment, the two can mix. Set `[wake] enabled = false` to rely on `wait` only.
-- **The conversation digest reads Claude Code transcripts only.** Codex parents get no digest yet.
 - **`files` lists only changes made through dsh's edit tools.** Files changed by shell commands aren't included.
 
 ## Layout
@@ -87,7 +97,7 @@ back up).
 orchmcp/mcp.py       MCP server: tools, descriptions, compact output
 orchmcp/jobs.py      job lifecycle, panes, briefs, wait, wake, state
 orchmcp/dsh.py       dsh-tui adapter: inject socket, session log, question keys
-orchmcp/plugin.py    dsh-orchmcp client: load the plugin into workers, answer over its socket
+orchmcp/plugin.py    dsh-orchmcp client: load the plugin into workers, answers and events over its socket
 orchmcp/context.py   conversation digest, git diff, worktrees
 orchmcp/herdr.py     herdr CLI wrapper
 orchmcp/cli.py       orchmcp mcp | status | watch

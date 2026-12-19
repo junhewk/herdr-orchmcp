@@ -1,4 +1,4 @@
-# orchmcp v0.3 — one-page spec
+# orchmcp v0.4 — one-page spec
 
 ## Goal
 
@@ -25,6 +25,7 @@ results, no screen reading, and no CLI output to parse.
 | dsh asks listeners of `user-questions/request` in turn, all with the same request object | The dsh-orchmcp plugin adds an abort signal, lets the dialog open, and races it against its socket. When orchmcp wins, the dialog closes and the answer is recorded natively |
 | dsh-tui's "never ask for approval" policy line makes small models think questions are banned | The brief states that questions are still allowed |
 | herdr `agent prompt` works on Claude/Codex panes; Claude Code exports `CLAUDE_CODE_SESSION_ID` and `HERDR_PANE_ID` to MCP servers | Wake by prompt; the conversation digest comes from `~/.claude/projects/*/<session>.jsonl` |
+| Codex (0.177.4) strips `HERDR_*` from MCP servers unless `env_vars` lists them, names itself in `initialize`, and sends its session id as `_meta.threadId` with each tool call | The session id arrives late: it is used for the digest (`~/.codex/sessions/**/rollout-*-<id>.jsonl`), never for the state file, which is named after the pane |
 
 ## Data model
 
@@ -38,11 +39,17 @@ tool_calls, seconds}, `question` {call, questions}, `delivered`, `error`, `brief
 Status: `queued → starting → working ⇄ question → done → (reply) working … → closed`. A job can
 also end `failed` (start timeout, pane closed, worker exited, dependency failed) or `cancelled`.
 
-## Answering questions
+## The worker plugin
 
 With a dsh-orchmcp checkout (`worker.plugin`), a worker starts as `dsh-tui --patch
 ~/.local/state/orchmcp/dsh-orchmcp.yml -- …` with `ORCHMCP_SOCKET` set to a path of its own. `reply`
-sends the answer there. The protocol is in the plugin's README.
+sends the answer there, and the monitor reads the session's events from it, each time only what is
+new. The protocol is in the plugin's README.
+
+Events: they have the log file's shape, so both sources go through the same parser. If the session
+isn't live, read the log this time; if the plugin is unreachable or too old, read the log from then on.
+
+Answers:
 
 - **Plugin unreachable, or it can't help** (no socket, other protocol version, `unsupported`): type the answer into the dialog.
 - **Plugin refuses, or doesn't reply:** never type, because the dialog may be gone and the keys would land elsewhere. If the log shows an answer, report that one; otherwise `reply` fails and the question stays.
@@ -52,7 +59,7 @@ sends the answer there. The protocol is in the plugin's README.
 
 1. **starting:** match pane pids to an inject record, giving the session and socket. Rename the pane `orchmcp-<id>`. Fail after `start_timeout_s`.
 2. **pane or agent gone for more than 6 s:** the job fails, with the screen tail when the worker exited.
-3. **Fold the session log into turns:**
+3. **Fold the session events (plugin, or log file) into turns:**
    - a pending question becomes `question`;
    - an ended turn at or after `target` becomes `done` with its result (`cancelled` if an interrupt was requested);
    - a new turn started by hand in a done pane becomes `working` again.
@@ -64,4 +71,5 @@ sends the answer there. The protocol is in the plugin's README.
 - From a real Claude Code session in herdr: `delegate` → the agent ends its turn → the worker finishes → orchmcp wakes it → `wait` → a correct one-line summary.
 - Scripted MCP client: parallel jobs, `after` handoff of a report into the next brief, a follow-up turn in the same session, `result part=turn`, and two questions in one dialog (an option and free text) recorded correctly.
 - v0.3: the same with the plugin: a multi-select answer recorded as options, and a late `reply` after a hand answer reported as such.
-- 38 unit tests: `python3 -m unittest tests.test_jobs`.
+- v0.4: a job run from the plugin's events alone folds to the same turns as the log; a `codex exec` session delegates, and the worker answers from the conversation digest.
+- 46 unit tests: `python3 -m unittest tests.test_jobs`.
