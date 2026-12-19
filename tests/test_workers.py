@@ -465,6 +465,39 @@ class Common(Agents):
         with mock.patch.object(workers, "available", lambda cfg: []):
             self.assertEqual(self.m.delegate("x")["status"], "starting")
 
+    def test_no_agent_is_the_default_by_itself(self):
+        self.assertEqual(load_config(self.dir / "none.toml")["worker"]["agent"], "")
+        self.cfg["worker"]["agent"] = ""
+        with self.assertRaisesRegex(JobError, "name the agent with `agent`; installed here: dsh, codex"):
+            self.m.delegate("x")
+        self.assertEqual(self.m.delegate("x", agent="codex")["agent"], "codex")
+        self.cfg["roles"]["reviewer"]["agent"] = "codex"
+        self.assertEqual(self.m.delegate("x", role="reviewer")["agent"], "codex")
+        with mock.patch.object(workers, "available", lambda cfg: ["codex"]):  # no choice to make
+            self.assertEqual(self.m.delegate("x")["agent"], "codex")
+        with mock.patch.object(workers, "available", lambda cfg: []):
+            with self.assertRaisesRegex(JobError, "none of the agents orchmcp knows was found here"):
+                self.m.delegate("x")
+
+    def test_the_tool_says_who_chooses(self):
+        def said():
+            return mcp.tools(self.m)[0]["inputSchema"]["properties"]["agent"]["description"]
+        self.assertIn("Default: dsh; name another only when", said())
+        self.cfg["worker"]["agent"] = ""
+        self.assertIn("pick one that suits the task", said())
+        self.assertNotIn("Default", said())
+        self.cfg["roles"]["planner"]["agent"] = "codex"
+        self.assertIn("leave it out there: planner (codex)", said())
+
+    def test_dsh_settings_from_before_they_moved(self):
+        p = self.dir / "old.toml"
+        p.write_text('[worker]\ncommand = ["dst"]\nplugin = ""\n')
+        self.assertEqual(load_config(p)["agents"]["dsh"], {"command": ["dst"], "plugin": ""})
+        p.write_text('[worker]\ncommand = ["dst"]\n[agents.dsh]\ncommand = ["mine"]\n')
+        cfg = load_config(p)
+        self.assertEqual(cfg["agents"]["dsh"], {"command": ["mine"], "plugin": "auto"})
+        self.assertNotIn("command", cfg["worker"])
+
     def test_config_adds_agents_and_roles(self):
         p = self.dir / "c.toml"
         p.write_text('[agents.codex]\nmodel = "m"\n[agents.mine]\nkind = "pi"\ncommand = ["my-pi"]\n[roles.tester]\ninstructions = "Test."\n')

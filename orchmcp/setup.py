@@ -43,9 +43,9 @@ def main() -> int:
         say("herdr is not on your PATH; workers get their panes from it")
     cfg = load_config()
     found, default = workers.available(cfg), cfg["worker"]["agent"]
-    say(f"agents it can use as workers: {', '.join(found) or 'none found'}; default: {default}")
-    if default not in found:
-        say(f'{default} is not on your PATH; set another default in {CONFIG_PATH}: [worker] agent = "{(found or ["codex"])[0]}"')
+    say(f"agents it can use as workers: {', '.join(found) or 'none found'}" + (f"; default: {default}" if default else ""))
+    if default and default not in found:
+        say(f'{default} is not on your PATH; it is your default in {CONFIG_PATH}')
     if "dsh" in found and not plugin.installed() and not plugin.find("auto"):
         say(f"for dsh-tui workers, to answer their questions without typing: {DSH_PLUGIN}")
     others = known(cfg, Herdr())

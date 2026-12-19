@@ -180,7 +180,8 @@ class Base(unittest.TestCase):
         self.clock = Clock()
         self.cfg = load_config(self.dir / "none.toml")
         self.cfg["context"]["share_conversation"] = False
-        self.cfg["worker"]["plugin"] = ""  # not whatever is checked out next to this repo
+        self.cfg["worker"]["agent"] = "dsh"
+        self.cfg["agents"]["dsh"]["plugin"] = ""  # not whatever is checked out next to this repo
         p = mock.patch.object(workers, "available", lambda cfg: ["dsh", "codex"])  # not this machine's
         p.start()
         self.addCleanup(p.stop)
@@ -440,7 +441,7 @@ class Plugin(Base):
         self.entry = self.dir / "dsh orchmcp" / "index.js"
         self.entry.parent.mkdir()
         self.entry.write_text("")
-        self.cfg["worker"]["plugin"] = str(self.entry.parent)
+        self.cfg["agents"]["dsh"]["plugin"] = str(self.entry.parent)
         self.profile = self.dir / "profile.json"
         p = mock.patch.object(plugin, "PROFILE", self.profile)  # not this machine's
         p.start()
@@ -491,7 +492,7 @@ class Plugin(Base):
 
     def test_no_plugin_means_the_plain_command(self):
         for setting, command in (("", ["dsh-tui"]), ("/nowhere", ["dsh-tui"]), (str(self.entry), ["my-wrapper"])):
-            self.cfg["worker"].update(plugin=setting, command=command)
+            self.cfg["agents"]["dsh"].update(plugin=setting, command=command)
             jid, _ = self.run_job()
             run = [c for c in self.h.calls if c[0] == "run"][-1][2]
             self.assertTrue(run.startswith(f"{command[0]} -- "), run)
@@ -505,7 +506,7 @@ class Plugin(Base):
         self.assertTrue(run.startswith("dsh-tui -- "), run)
         self.assertEqual(self.h.env["ORCHMCP_SOCKET"], self.m.jobs[jid]["answer_socket"])
         self.m.close([jid])
-        self.cfg["worker"]["plugin"] = ""  # off means off
+        self.cfg["agents"]["dsh"]["plugin"] = ""  # off means off
         jid, _ = self.run_job()
         self.assertIsNone(self.m.jobs[jid]["answer_socket"])
 
@@ -689,9 +690,16 @@ class Setup(unittest.TestCase):
     def test_missing_agents_are_skipped(self):
         code, out = self.run_setup()
         self.assertEqual(code, 0)
-        for s in ("Claude Code not found", "Codex not found", "none found", "dsh is not on your PATH"):
+        for s in ("Claude Code not found", "Codex not found", "none found"):
             self.assertIn(s, out)
+        self.assertNotIn("default", out)
         self.assertFalse(self.codex.exists())
+
+    def test_a_default_that_is_missing_is_named(self):
+        cfg = load_config(self.codex)  # no such file: the defaults
+        cfg["worker"]["agent"] = "pi"
+        with mock.patch.object(setup, "load_config", lambda: cfg):
+            self.assertIn("pi is not on your PATH; it is your default", self.run_setup()[1])
 
     def test_link_moves_from_an_older_install_but_never_replaces_a_strangers_file(self):
         self.link.parent.mkdir(parents=True)

@@ -10,19 +10,19 @@
 </p>
 
 **Let Claude Code or Codex hand work to other coding agents, in [herdr](https://herdr.dev) panes you can watch.**
-Codex, Claude Code, pi, OpenCode, Hermes, dsh-tui on a local model and others work as its workers,
-planners and reviewers, on this machine or on your other ones.
+Claude Code, Codex, pi, OpenCode, Hermes, dsh-tui and others work as its workers, planners and
+reviewers, on this machine or on your other ones.
 
 ```
-Claude Code / Codex ──MCP──▶ orchmcp ──herdr──▶ worker panes (codex, claude, dsh-tui, pi, ...)
+Claude Code / Codex ──MCP──▶ orchmcp ──herdr──▶ worker panes (claude, codex, opencode, pi, ...)
         ▲                       │  └─ session records ◀── turns, final answers, changed files
         └── herdr agent prompt ─┘
             ("w1 done, call wait")
 ```
 
-- **Just ask.** *"Have Codex plan this, let dsh do the steps, then get a review from Claude."* Your main agent does the rest through MCP tools.
+- **Just ask.** *"Have Codex plan this, let OpenCode do the steps, then get a review from Claude."* Your main agent does the rest through MCP tools.
 - **Nothing hidden.** Every worker is a real session in a visible pane that you can watch or take over.
-- **Any agent, any role.** Choose who plans, who works and who reviews, with which model and effort.
+- **Any agent, any role.** No agent is special: say who plans, who works and who reviews, or let your main agent choose from those you have.
 - **Other machines too.** Use the agents of every machine linked to herdr, over SSH.
 - **Few tokens.** The main agent gets each worker's final message, word for word, and nothing else.
 - **In parallel or in order.** Jobs run side by side, or one gets the reports of those before it.
@@ -46,19 +46,8 @@ herdr plugin install junhewk/herdr-orchmcp
 This links the `orchmcp` command into `~/.local/bin` and registers its MCP server with Claude Code and
 Codex, whichever you have. Start a new session of your main agent and it has the tools.
 
-If you don't use dsh-tui, also choose another default worker in `~/.config/orchmcp/config.toml`:
-
-```toml
-[worker]
-agent = "codex"
-```
-
-If you do, add its [worker plugin](https://github.com/junhewk/dsh-orchmcp), so that orchmcp can answer
-dsh-tui's questions and read its results directly. Without it you need `zstd`.
-
-```sh
-dsh plugin --profile dsh-tui add github:junhewk/dsh-orchmcp
-```
+It uses the agents you already have, so there is nothing else to set up. (For dsh-tui there is an
+[optional plugin](#dsh-tui).)
 
 - **Check or repeat the setup:** `~/.local/bin/orchmcp setup`. Run it again after installing another agent. It adds what is missing and leaves your own settings alone.
 - **Update:** `herdr plugin update orchmcp`
@@ -69,7 +58,7 @@ dsh plugin --profile dsh-tui add github:junhewk/dsh-orchmcp
 1. Open Claude Code or Codex in a herdr pane.
 2. Ask it, in your own words:
    - *"Let a worker write the tests while you go on."*
-   - *"Have Codex plan this, then give the steps to dsh."*
+   - *"Have Codex plan this, then give the steps to pi."*
    - *"Get a review of my changes from Claude."*
    - *"Have Codex on workbox run the benchmarks."*
 3. Watch the workers in the `orchmcp` tab. `orchmcp watch`, or the herdr action "orchmcp: job list", shows all jobs.
@@ -82,20 +71,38 @@ it is idle.
 
 | `agent` | Result comes from | Changed files | `model` / `effort` | Planner and reviewer can't edit because |
 |---|---|---|---|---|
-| `dsh` (default) | dsh-orchmcp plugin, or dsh's log | yes | set in dsh-tui | they are told not to |
-| `codex` | its rollout file | yes | both | read-only sandbox |
 | `claude` | its transcript | yes | both | edit tools are off (shell stays on) |
-| `pi` | its session file | yes | both | edit tools are off (shell stays on) |
-| `opencode` | its database | yes | model | its `plan` agent |
+| `codex` | its rollout file | yes | both | read-only sandbox |
+| `dsh` ([dsh-tui](#dsh-tui)) | its plugin, or its log | yes | set in dsh-tui | they are told not to |
 | `hermes` | its database | yes | both | they are told not to |
+| `opencode` | its database | yes | model | its `plan` agent |
+| `pi` | its session file | yes | both | edit tools are off (shell stays on) |
 | `agy`, `cursor`, `copilot`, `grok`, or any other [agent herdr can start](https://herdr.dev/docs/agents/) | a report file the agent writes in `.orchmcp/` | no | `agy` only | they are told not to |
 
 The first six were tested live, as was the report-file way, but `agy` itself hasn't been run yet.
 
-- **Cost:** dsh uses your local model. The others use your own plan or API key for that agent.
+- **Who gets a job:** the agent you name, or else the one your main agent picks. To settle it, set a default for all jobs or one per [role](#roles):
+
+  ```toml
+  [worker]
+  agent = "opencode"
+  ```
+- **Cost:** each agent uses the model it is set up with: your own plan, your API key, or a local model.
 - **Permissions:** agents run with your own settings. The exceptions are Claude Code, which gets `--permission-mode auto`, and `agy`, which gets `--mode accept-edits`. Change either in `args`.
 - **Prompts that are yours to answer** (trust this folder, allow this command): the job becomes `blocked` and the main agent tells you which pane. Codex and Claude Code ask about a folder the first time they run in it.
 - **Hermes** doesn't tell MCP servers that they run inside a worker, so don't add orchmcp to Hermes.
+
+### dsh-tui
+
+dsh-tui asks its questions in a dialog that other programs can't reach. The optional
+[dsh-orchmcp](https://github.com/junhewk/dsh-orchmcp) plugin lets orchmcp answer them directly, and read results from
+dsh-tui instead of its log file:
+
+```sh
+dsh plugin --profile dsh-tui add github:junhewk/dsh-orchmcp
+```
+
+Without it, orchmcp types the answer into the dialog, and you need `zstd` to read the log.
 
 ## Roles
 
@@ -135,7 +142,7 @@ laptop:   Claude Code / Codex ─▶ orchmcp ─▶ panes on the laptop
 3. Check them: `orchmcp machines`
 
    ```
-   workbox: ready; orchmcp 0.6.0; agents: dsh, codex, claude; default: dsh
+   workbox: ready; orchmcp 0.7.0; agents: claude, codex, opencode
    ```
 
 Then ask for it (*"on workbox"*), or give a role a home of its own: `[roles.reviewer]` `machine = "workbox"`.
@@ -199,15 +206,9 @@ becomes the worker's first prompt, so it's visible in the pane. It holds:
 waiting for it. A turn that ends in an error, such as a usage limit, counts as failed too. `reply` can continue
 either. Long messages are cut (default 4000 characters); `result` has the rest, the turn's steps, or the screen.
 
-**dsh-tui workers** are followed through the sessions dsh-tui already keeps:
-
-| Need | Used |
-|---|---|
-| Start on a task | `dsh-tui -- "$(cat brief.md)"` in a new herdr pane |
-| Pane → session | `herdr pane process-info` pids ∩ `~/.dsh-tui/inject/servers.json` |
-| Follow-ups | the session's inject socket: the message appears in the TUI as if you'd typed it |
-| Done, final answer, files | the session's events, from the plugin when it is there, otherwise from dsh's log file, whose place and format can change between versions |
-| Questions | `ask_user_question` calls, with their options. With the plugin orchmcp answers directly, the dialog stays open for you too, and the first answer wins. Without it, orchmcp types the answer into the dialog |
+**In between.** Each agent already keeps a record of its session: a transcript, a log or a database. orchmcp follows
+that, not the screen, to know when a turn ends, what the final message is and which files changed. Follow-ups are typed
+into the same session, so a worker keeps what it knows.
 
 The design, and the facts about each agent it rests on, are in [docs/SPEC.md](docs/SPEC.md).
 
@@ -223,7 +224,7 @@ The design, and the facts about each agent it rests on, are in [docs/SPEC.md](do
 ## Limitations
 
 - **Not yet run on a Mac.** It is developed on Linux; its tests also pass on Python 3.9, the version macOS ships.
-- **Without dsh-orchmcp, answering a dsh-tui question types into its dialog.** It's a narrow, verified key sequence, but it is still typing, and several options of a multi-select question are recorded as free text.
+- **dsh-tui without its plugin: answering a question types into its dialog.** It's a narrow, verified key sequence, but it is still typing, and several options of a multi-select question are recorded as free text.
 - **Slash commands can't be injected.** Every job gets a fresh pane and session instead of `/new`, and follow-ups continue that session.
 - **Waking the main agent submits a prompt to its pane.** If you're typing there at that moment, the two can mix. Set `[wake]` `enabled = false` to rely on `wait` only.
 - **The list of changed files holds only changes made through an agent's edit tools,** not those made by shell commands.

@@ -10,13 +10,9 @@ from .compat import tomllib
 
 DEFAULTS: dict = {
     "worker": {
-        # The agent a delegate goes to when neither the call nor its role names one.
-        "agent": "dsh",
-        # dsh-tui's launch command; orchmcp appends `-- <prompt>`. Other agents: [agents.<name>] below.
-        "command": ["dsh-tui"],
-        # The dsh-orchmcp plugin: "auto" uses the one installed in the dsh-tui profile, or else a checkout
-        # next to this one; or give a checkout's path, used when none is installed; "" turns it off.
-        "plugin": "auto",
+        # Who takes a job when neither the call nor its role names an agent. Empty: the only one installed, or
+        # else the requester has to name one.
+        "agent": "",
         # Worker panes open at once. More delegates queue; finished, collected workers are closed to make room.
         "max_live": 4,
         # Panes per herdr tab before a new `orchmcp` tab is opened.
@@ -27,15 +23,17 @@ DEFAULTS: dict = {
     # Per agent: command, args (always added), read_only_args (added for planner and reviewer), model, effort,
     # data_dir (where it keeps its sessions, if moved). A new name needs `kind`: one of these, or any agent herdr knows.
     "agents": {
-        "dsh": {},
-        "codex": {"read_only_args": ["--sandbox", "read-only", "--ask-for-approval", "never"]},
+        "agy": {"args": ["--mode", "accept-edits"]},
         # "auto": Claude Code judges each action itself; only risky ones stop for the user.
         "claude": {"args": ["--permission-mode", "auto", "--disallowedTools", "AskUserQuestion,EnterPlanMode"],
                    "read_only_args": ["--disallowedTools", "Edit,Write,NotebookEdit"]},
-        "pi": {"read_only_args": ["--exclude-tools", "edit,write"]},
-        "opencode": {"read_only_args": ["--agent", "plan"]},
+        "codex": {"read_only_args": ["--sandbox", "read-only", "--ask-for-approval", "never"]},
+        # plugin: dsh-orchmcp. "auto" uses the one installed in the dsh-tui profile, or else a checkout next to this
+        # one; or give a checkout's path, used when none is installed; "" turns it off.
+        "dsh": {"command": ["dsh-tui"], "plugin": "auto"},
         "hermes": {"command": ["hermes", "chat"], "args": ["--source", "tool"]},
-        "agy": {"args": ["--mode", "accept-edits"]},
+        "opencode": {"read_only_args": ["--agent", "plan"]},
+        "pi": {"read_only_args": ["--exclude-tools", "edit,write"]},
     },
     # Per role: agent, machine, model, effort (empty: the worker's), read_only, share_conversation, result_chars (cap on
     # what `wait` returns), instructions. Add your own the same way. The reviewer does not see the requester's conversation, so that it judges the work and not the story.
@@ -97,4 +95,8 @@ def load_config(path: str | Path | None = None) -> dict:
                     cfg[section].setdefault(key, {}).update(v)
                 else:
                     cfg[section][key] = v
+        for key in ("command", "plugin"):  # where dsh-tui's settings were before v0.7
+            old = cfg["worker"].pop(key, None)
+            if old is not None and key not in user.get("agents", {}).get("dsh", {}):
+                cfg["agents"]["dsh"][key] = old
     return cfg

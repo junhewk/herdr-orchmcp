@@ -67,7 +67,7 @@ def show_machines() -> int:
     found = survey(machines, STATE_DIR)
     for name, r in found.items():
         print(f"{name}: " + (f"PROBLEM: {r['problem']}" if "problem" in r else
-                             f"ready; orchmcp {r['version']}; agents: {', '.join(r['agents']) or 'none found'}; default: {r['default']}"))
+                             f"ready; orchmcp {r['version']}; agents: {', '.join(r['agents']) or 'none found'}" + (f"; default: {r['default']}" if r["default"] else "")))
     return 1 if any("problem" in r for r in found.values()) else 0
 
 

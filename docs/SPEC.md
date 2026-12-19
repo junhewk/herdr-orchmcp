@@ -1,4 +1,4 @@
-# orchmcp v0.6 — one-page spec
+# orchmcp v0.7 — one-page spec
 
 ## Goal
 
@@ -46,6 +46,7 @@ results, no screen reading, and no CLI output to parse.
 - Herdr shows Hermes idle while it works, so its state never ends a turn there. An interrupted turn that nobody recorded ends after 8 s of idle.
 - A report-file agent that is idle with an unchanged screen for 45 s and no report fails the job.
 - A turn that ended in an error while herdr still shows the agent working is being retried: keep waiting.
+- No agent is the default unless the user sets one (`[worker]` `agent`) or only one is installed; otherwise `delegate` without `agent` fails and lists the installed ones.
 - `agent`, `model` and `effort` come from the call, then the role, then `[agents.<name>]`. A role's model is not used when the call names another agent.
 
 ## Other machines (`machines.py`, `host.py`)
@@ -86,7 +87,7 @@ job that is still starting closes its pane.
 ## The worker plugin
 
 If dsh-orchmcp is installed in the dsh-tui profile, dsh-tui loads it by itself. Otherwise, with a checkout
-(`worker.plugin`), a worker starts as `dsh-tui --patch ~/.local/state/orchmcp/dsh-orchmcp.yml -- …`. Either
+(`plugin` under `[agents.dsh]`), a worker starts as `dsh-tui --patch ~/.local/state/orchmcp/dsh-orchmcp.yml -- …`. Either
 way the worker gets `ORCHMCP_SOCKET`, a path of its own, without which the plugin does nothing. `reply`
 sends the answer there, and the monitor reads the session's events from it, each time only what is
 new. The protocol is in the plugin's README.
@@ -129,4 +130,5 @@ registration or a file of that name that isn't ours stays as it is.
 - v0.5: a Claude Code reviewer, started through orchmcp, reviewed the change itself; its ten findings are fixed and tested. In v0.6 another one found eight; the same.
 - v0.5.1: the same on Python 3.9, which macOS ships.
 - v0.6, from one Linux machine to another over real SSH: a Codex job there, its report used by a local dsh job, a follow-up through a killed connection, a result collected by a restarted requester, cancel, close, and Claude Code stopping at its trust prompt there. Not yet run from or to a Mac.
-- 108 unit tests: `python3 -m unittest tests.test_jobs tests.test_workers tests.test_machines`.
+- v0.7: no built-in default agent.
+- 112 unit tests: `python3 -m unittest tests.test_jobs tests.test_workers tests.test_machines`.

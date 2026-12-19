@@ -146,7 +146,7 @@ class DshAdapter:
 
 
 class Dsh(workers.Worker):
-    """dsh-tui, the default worker: it reports its own state and asks questions in a dialog we can answer."""
+    """dsh-tui: it reports its own state and asks questions in a dialog we can answer."""
 
     watch_blocked = False
     native_questions = True
@@ -159,7 +159,7 @@ class Dsh(workers.Worker):
         self.m = manager
 
     def command(self, job):
-        return [*(self.spec.get("command") or self.m.cfg["worker"]["command"]), *(self.spec.get("args") or []),
+        return [*(self.spec.get("command") or self.m.cfg["agents"]["dsh"]["command"]), *(self.spec.get("args") or []),
                 *((self.spec.get("read_only_args") or []) if job.get("read_only") else [])]
 
     def prepare(self, job):
@@ -645,7 +645,7 @@ class Manager:
     def vet(self, you: str, cwd: str, agent: str | None, role: str, spec: dict, model: str | None, effort: str | None,
             isolate: bool) -> dict:
         """Can this machine (the requester calls it `you`) take such a job? Says who would, and where."""
-        name = _agent(agent or self.cfg["worker"]["agent"])
+        name = _agent(agent or self._default(f"on {you}"))
         self._worker({"agent": name})
         if name in self.cfg["agents"] and not workers.installed(self.cfg, name):
             here = workers.available(self.cfg)
@@ -713,6 +713,14 @@ class Manager:
         self._save()  # first: if we are stopped here, it must not be started again
         worker.start(job, command, brief, inline)
 
+    def _default(self, where: str) -> str:
+        """Who takes a job that names no agent: the user's choice, or the only one there is."""
+        here = workers.available(self.cfg)
+        if self.cfg["worker"]["agent"] or len(here) == 1:
+            return self.cfg["worker"]["agent"] or here[0]
+        raise JobError(f"name the agent with `agent`; installed {where}: {', '.join(here)}" if here else
+                       f"none of the agents orchmcp knows was found {where}")
+
     def _role(self, role: str | None) -> dict:
         role = (role or "worker").strip().lower()
         if role not in self.cfg["roles"]:
@@ -723,7 +731,7 @@ class Manager:
         """Which agent takes the job, in what role, on what model: the call, then the role, then the agent's settings."""
         r = self._role(role) if r is None else r  # a requester on another machine brings its own role
         role = (role or "worker").strip().lower()
-        name = _agent(agent or r.get("agent") or self.cfg["worker"]["agent"])
+        name = _agent(agent or r.get("agent") or self._default("here"))
         worker = self._worker({"agent": name})
         if not agent and name not in (here := workers.available(self.cfg)) and here:
             raise JobError(f"{name}, the default for this, is not installed here; name one with `agent`: {', '.join(here)}"
@@ -749,7 +757,7 @@ class Manager:
 
     def _with_plugin(self, job: dict, command: list[str]) -> tuple[list[str], dict]:
         """Load dsh-orchmcp into this worker, if there is one, and give it a socket to answer on."""
-        setting = self.cfg["worker"]["plugin"]
+        setting = self.cfg["agents"].get(job["agent"], {}).get("plugin", self.cfg["agents"]["dsh"]["plugin"])
         if not (setting and plugin.installed()):
             entry = plugin.find(setting)
             overlay = self.state_dir / "dsh-orchmcp.yml"

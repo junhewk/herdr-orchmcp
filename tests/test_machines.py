@@ -61,7 +61,8 @@ class Far(Base):
         self.box_h = FakeHerdr()
         self.box_a = FakeAdapter(self.box_h)
         self.box_cfg = load_config(self.dir / "none.toml")
-        self.box_cfg["worker"]["plugin"] = ""
+        self.box_cfg["worker"]["agent"] = "dsh"
+        self.box_cfg["agents"]["dsh"]["plugin"] = ""
         self.cfg["machines"]["box"] = {"ssh": "me@box.lan"}
         self.asked, self.down, self.swallow, self.during = [], False, None, None
         self.join()
@@ -393,6 +394,9 @@ class Asking(Far):
             self.far(agent="claude")
         self.here = ["codex"]
         with self.assertRaisesRegex(JobError, "dsh, the default there, is not installed on box"):
+            self.far()
+        self.box_cfg["worker"]["agent"] = ""
+        with self.assertRaisesRegex(JobError, "name the agent with `agent`; installed on box: dsh, codex"):
             self.far()
         self.down = True
         with self.assertRaisesRegex(Unreachable, "box: SSH failed"):

@@ -16,7 +16,7 @@ PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 
 INSTRUCTIONS = """\
 orchmcp runs other coding agents in visible herdr panes next to you, as workers, planners or reviewers:
-dsh (dsh-tui on a local model) by default, or Codex, Claude Code, pi, OpenCode, Hermes and others.
+Claude Code, Codex, pi, OpenCode, Hermes, dsh-tui and others, whichever the user has.
 They read files, run commands and edit code themselves, and you get back only their final report, so
 they save your context; all but local models use the user's own plan or API key for that agent. Use
 them for self-contained tasks that can run while you do something else, or in parallel with each
@@ -50,7 +50,7 @@ TOOLS = [
                 "diff": {"type": "string", "description": "Include `git diff <ref>` of the working tree in the brief, e.g. \"HEAD\"."},
                 "share_conversation": {"type": "boolean", "description": "Include a digest of your recent conversation with the user (default true; false for reviewers, so they judge for themselves)."},
                 "name": {"type": "string", "description": "Short label for status lists."},
-                "agent": {"type": "string", "description": "Which agent does it. Name one only when the user or the task calls for it."},
+                "agent": {"type": "string", "description": "Which agent does it."},
                 "role": {"type": "string", "description": "worker (default): does the task. planner: changes nothing, returns steps ready to delegate. reviewer: changes nothing, returns findings and a verdict."},
                 "model": {"type": "string", "description": "Model, in the agent's own naming. Default: the agent's own setting. Not for dsh."},
                 "effort": {"type": "string", "description": "Reasoning effort, e.g. high or max, for agents that have it."},
@@ -138,8 +138,12 @@ def tools(m: Manager) -> list[dict]:
     """TOOLS, with the agents this machine has and the user's roles filled in."""
     out = copy.deepcopy(TOOLS)
     p = out[0]["inputSchema"]["properties"]
-    p["agent"]["description"] += (f" Installed here: {', '.join(workers.available(m.cfg)) or 'none found'}; default"
-                                  f" {m.cfg['worker']['agent']}. Other agents herdr can start (agy, cursor, copilot, ...) work too.")
+    default, mine = m.cfg["worker"]["agent"], [f"{r} ({v['agent']})" for r, v in m.cfg["roles"].items() if v.get("agent")]
+    p["agent"]["description"] += (
+        (f" Default: {default}; name another only when the user or the task calls for it." if default else
+         " Name the one the user asked for, or else pick one that suits the task.")
+        + (f" The user has chosen one for these roles, so leave it out there: {', '.join(mine)}." if mine else "")
+        + f" Installed here: {', '.join(workers.available(m.cfg)) or 'none found'}. Other agents herdr can start (cursor, copilot, ...) work too.")
     others, seen = m.machines(), m.seen_machines()
     if others:
         p["machine"]["description"] += " Known: " + "; ".join(

@@ -485,7 +485,7 @@ def available(cfg: dict) -> list[str]:
 
 def installed(cfg: dict, name: str) -> bool:
     spec = cfg["agents"][name]
-    cmd = cfg["worker"]["command"] if name == "dsh" else spec.get("command") or [spec.get("kind") or name]
+    cmd = spec.get("command") or (cfg["agents"]["dsh"]["command"] if spec.get("kind") == "dsh" else [spec.get("kind") or name])
     return bool(cmd and shutil.which(os.path.expanduser(cmd[0])))
 
 
