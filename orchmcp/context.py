@@ -104,12 +104,12 @@ def describe_files(cwd: str, files: list[str]) -> list[str]:
 
 
 def make_worktree(cwd: str, job_id: str, tag: str) -> tuple[str, str]:
-    """A git worktree for one job at <repo>/.orchd/worktrees/<tag>-<job>, on branch orchd/<tag>/<job>."""
+    """A git worktree for one job at <repo>/.orchmcp/worktrees/<tag>-<job>, on branch orchmcp/<tag>/<job>."""
     root = git_root(cwd)
     if not root:
         raise RuntimeError(f"isolate needs a git repository; {cwd} is not in one")
-    path = Path(root) / ".orchd" / "worktrees" / f"{tag}-{job_id}"
-    branch = f"orchd/{tag}/{job_id}"
+    path = Path(root) / ".orchmcp" / "worktrees" / f"{tag}-{job_id}"
+    branch = f"orchmcp/{tag}/{job_id}"
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
         exclude_from_git(root)
@@ -129,6 +129,6 @@ def exclude_from_git(root: str) -> None:
     info.mkdir(parents=True, exist_ok=True)
     exclude = info / "exclude"
     lines = exclude.read_text().splitlines() if exclude.exists() else []
-    if ".orchd/" not in lines:
+    if ".orchmcp/" not in lines:
         with exclude.open("a") as f:
-            f.write(("\n" if lines and lines[-1] else "") + ".orchd/\n")
+            f.write(("\n" if lines and lines[-1] else "") + ".orchmcp/\n")

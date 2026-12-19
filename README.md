@@ -1,4 +1,4 @@
-# orchd
+# orchmcp
 
 Local worker agents for Claude Code and Codex. Each worker is a real dsh-tui session in a
 visible herdr pane, running a local model. Your main agent hands work out and gets reports back
@@ -6,7 +6,7 @@ through MCP tools. It does that itself, inside its own turn: no CLI to drive, no
 screens to read.
 
 ```
-Claude Code / Codex ──MCP──▶ orchd mcp ──herdr CLI──▶ worker panes (dsh-tui)
+Claude Code / Codex ──MCP──▶ orchmcp mcp ──herdr CLI──▶ worker panes (dsh-tui)
         ▲                       │  ├─ inject socket ──▶ prompts into the live session
         └── herdr agent prompt ─┘  └─ session log  ◀── turns, final answers, questions
             ("w1 done, call wait")
@@ -21,13 +21,13 @@ Claude Code / Codex ──MCP──▶ orchd mcp ──herdr CLI──▶ worker
 | `reply(handle, text, answers?)` | Answers a worker's question, or starts a follow-up turn in the same worker session. |
 | `status()`, `result(handle, part)`, `cancel(handle)`, `close(handles?)` | List jobs, get the full final message, turn steps or screen, interrupt a turn, close panes. |
 
-If the main agent ends its turn while workers run, orchd types
-`[orchd] w1 done. Call the orchd wait tool to collect.` into its pane once results are ready and
+If the main agent ends its turn while workers run, orchmcp types
+`[orchmcp] w1 done. Call the orchmcp wait tool to collect.` into its pane once results are ready and
 it is idle. The agent then collects the results without you doing anything.
 
 ## Context sharing and result passing (the token side)
 
-- **Into the worker:** orchd builds the brief, not the main agent. The brief holds:
+- **Into the worker:** orchmcp builds the brief, not the main agent. The brief holds:
   - the task and the main agent's notes;
   - the files listed (by path and line count; the worker reads them itself);
   - the final reports of the jobs named in `after`, handed over directly;
@@ -58,23 +58,23 @@ can't reach it.
 Requires Python 3.11+, herdr 0.9.5+, dsh-tui, and `zstd` on PATH.
 
 ```sh
-ln -s "$PWD/bin/orchd" ~/.local/bin/orchd
-claude mcp add --scope user orchd -- ~/.local/bin/orchd mcp     # Claude Code
-codex mcp add orchd -- ~/.local/bin/orchd mcp                    # Codex
+ln -s "$PWD/bin/orchmcp" ~/.local/bin/orchmcp
+claude mcp add --scope user orchmcp -- ~/.local/bin/orchmcp mcp     # Claude Code
+codex mcp add orchmcp -- ~/.local/bin/orchmcp mcp                    # Codex
 herdr plugin link "$PWD"                                         # optional: job list pane
 ```
 
-Run your agent inside herdr, so that `HERDR_PANE_ID` is set and orchd can open panes next to it
-and wake it. `orchd status` lists every session's jobs. `orchd watch` (or the herdr action
-"orchd: job list") keeps the list on screen.
+Run your agent inside herdr, so that `HERDR_PANE_ID` is set and orchmcp can open panes next to it
+and wake it. `orchmcp status` lists every session's jobs. `orchmcp watch` (or the herdr action
+"orchmcp: job list") keeps the list on screen.
 
-Settings are in `~/.config/orchd/config.toml`; see `examples/config.toml`. Session state is kept in
-`~/.local/state/orchd/` (one file per requester session, so a restarted MCP server picks its jobs
+Settings are in `~/.config/orchmcp/config.toml`; see `examples/config.toml`. Session state is kept in
+`~/.local/state/orchmcp/` (one file per requester session, so a restarted MCP server picks its jobs
 back up).
 
 ## Limits
 
-- **Answering questions types into the dialog.** It's a narrow, verified key sequence, but it is still typing. A small dsh plugin hooked into dsh's `user-questions/request` chain could answer them cleanly instead.
+- **Answering questions types into the dialog.** It's a narrow, verified key sequence, but it is still typing. The planned companion dsh plugin, `dsh-orchmcp`, would answer them through dsh's `user-questions/request` chain instead.
 - **Slash commands can't be injected.** Every job gets a fresh pane and session instead of `/new`, and follow-ups continue that session.
 - **Waking the main agent submits a prompt to its pane.** If you're typing in that pane at that moment, the two can mix. Set `[wake] enabled = false` to rely on `wait` only.
 - **The conversation digest reads Claude Code transcripts only.** Codex parents get no digest yet.
@@ -83,13 +83,16 @@ back up).
 ## Layout
 
 ```
-orchd/mcp.py      MCP server: tools, descriptions, compact output
-orchd/jobs.py     job lifecycle, panes, briefs, wait, wake, state
-orchd/dsh.py      dsh-tui adapter: inject socket, session log, question keys
-orchd/context.py  conversation digest, git diff, worktrees
-orchd/herdr.py    herdr CLI wrapper
-orchd/cli.py      orchd mcp | status | watch
-legacy/v0.1/      the earlier Orca-style coordinator CLI (run/task/dispatch), kept for reference
+orchmcp/mcp.py       MCP server: tools, descriptions, compact output
+orchmcp/jobs.py      job lifecycle, panes, briefs, wait, wake, state
+orchmcp/dsh.py       dsh-tui adapter: inject socket, session log, question keys
+orchmcp/context.py   conversation digest, git diff, worktrees
+orchmcp/herdr.py     herdr CLI wrapper
+orchmcp/cli.py       orchmcp mcp | status | watch
+bin/orchmcp          launcher (symlink it into ~/.local/bin)
+herdr-plugin.toml    herdr plugin: the job-list pane
 ```
+
+The earlier Orca-style coordinator CLI (v0.1, then named orchd) is the first commit in the git history.
 
 Tests: `python3 -m unittest tests.test_jobs`

@@ -1,4 +1,4 @@
-"""orchd jobs, the dsh log parser and the MCP layer, against fake herdr and fake dsh sessions."""
+"""orchmcp jobs, the dsh log parser and the MCP layer, against fake herdr and fake dsh sessions."""
 
 import io
 import json
@@ -10,10 +10,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from orchd import context, dsh, mcp  # noqa: E402
-from orchd.config import load_config  # noqa: E402
-from orchd.herdr import HerdrError  # noqa: E402
-from orchd.jobs import JobError, Manager, Parent  # noqa: E402
+from orchmcp import context, dsh, mcp  # noqa: E402
+from orchmcp.config import load_config  # noqa: E402
+from orchmcp.herdr import HerdrError  # noqa: E402
+from orchmcp.jobs import JobError, Manager, Parent  # noqa: E402
 
 
 class FakeHerdr:
@@ -90,7 +90,7 @@ class FakeAdapter:
         self.answered = []
 
     def launch_command(self, command, brief, inline):
-        from orchd.jobs import DshAdapter
+        from orchmcp.jobs import DshAdapter
         return DshAdapter.launch_command(self, command, brief, inline)
 
     def boot(self, pane):
@@ -185,7 +185,7 @@ class JobFlow(Base):
     def test_delegate_starts_visible_worker_with_brief_as_first_prompt(self):
         jid, pane = self.run_job(task="Make greet say hello", context_notes="keep it short", files=["greet.py"])
         self.assertEqual(jid, "w1")
-        self.assertIn(("tab", "orchd"), self.h.calls)
+        self.assertIn(("tab", "orchmcp"), self.h.calls)
         run = [c for c in self.h.calls if c[0] == "run"][0]
         self.assertTrue(run[2].startswith('dsh-tui -- "$(cat '))
         brief = Path(self.m.jobs[jid]["brief"]).read_text()
@@ -198,7 +198,7 @@ class JobFlow(Base):
         self.a.boot(pane)
         self.m.tick()
         self.assertEqual(self.m.jobs[jid]["status"], "working")
-        self.assertIn(("rename", pane, "orchd-w1"), self.h.calls)
+        self.assertIn(("rename", pane, "orchmcp-w1"), self.h.calls)
 
     def test_done_turn_returns_exact_final_message_and_files(self):
         jid, pane = self.run_job()
@@ -398,10 +398,10 @@ class JobFlow(Base):
         os.system(f"git -C {self.cwd} init -q && git -C {self.cwd} -c user.email=t@t -c user.name=t commit -q --allow-empty -m init")
         v = self.m.delegate("x", isolate=True)
         job = self.m.jobs[v["id"]]
-        self.assertTrue(job["cwd"].endswith(".orchd/worktrees/sess-1-w1"))
-        self.assertEqual(job["branch"], "orchd/sess-1/w1")
+        self.assertTrue(job["cwd"].endswith(".orchmcp/worktrees/sess-1-w1"))
+        self.assertEqual(job["branch"], "orchmcp/sess-1/w1")
         self.assertIn("separate git worktree", Path(job["brief"]).read_text())
-        self.assertIn(".orchd/", (self.cwd / ".git" / "info" / "exclude").read_text())
+        self.assertIn(".orchmcp/", (self.cwd / ".git" / "info" / "exclude").read_text())
 
     def test_state_survives_restart(self):
         jid, pane = self.run_job()
@@ -435,7 +435,7 @@ class Wake(Base):
         self.m.tick()
         self.assertEqual(len(self.prompts()), 1)
         self.assertIn("w1 done", self.prompts()[0][2])
-        self.assertIn("orchd wait", self.prompts()[0][2])
+        self.assertIn("orchmcp wait", self.prompts()[0][2])
         self.clock.t += 5
         self.m.tick()
         self.assertEqual(len(self.prompts()), 1)
@@ -465,7 +465,7 @@ class Wake(Base):
         self.clock.t += 5
         self.m.tick()
         self.m.tick()
-        self.assertIn(("notify", "orchd"), self.h.calls)
+        self.assertIn(("notify", "orchmcp"), self.h.calls)
 
 
 class DshLog(unittest.TestCase):

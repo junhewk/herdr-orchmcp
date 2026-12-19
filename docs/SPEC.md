@@ -1,4 +1,4 @@
-# orchd v0.2 — one-page spec
+# orchmcp v0.2 — one-page spec
 
 ## Goal
 
@@ -28,7 +28,7 @@ results, no screen reading, and no CLI output to parse.
 ## Data model
 
 One Manager per MCP server process (= one requester session). Its state is saved in
-`~/.local/state/orchd/sessions/<session>.json`, and a restarted server reloads it.
+`~/.local/state/orchmcp/sessions/<session>.json`, and a restarted server reloads it.
 
 Job: `id` (w1…), `task`, `context`, `files`, `after`, `cwd`, `branch?`, `status`, `pane`, `tab`,
 `session`, `socket`, `target` (the turn being awaited), `result` {turn, final, reason, model, files,
@@ -39,7 +39,7 @@ also end `failed` (start timeout, pane closed, worker exited, dependency failed)
 
 ## Monitor (every 1.5 s, while any job is open)
 
-1. **starting:** match pane pids to an inject record, giving the session and socket. Rename the pane `orchd-<id>`. Fail after `start_timeout_s`.
+1. **starting:** match pane pids to an inject record, giving the session and socket. Rename the pane `orchmcp-<id>`. Fail after `start_timeout_s`.
 2. **pane or agent gone for more than 6 s:** the job fails, with the screen tail when the worker exited.
 3. **Fold the session log into turns:**
    - a pending question becomes `question`;
@@ -50,6 +50,6 @@ also end `failed` (start timeout, pane closed, worker exited, dependency failed)
 
 ## Done when (met 2026-12-19)
 
-- From a real Claude Code session in herdr: `delegate` → the agent ends its turn → the worker finishes → orchd wakes it → `wait` → a correct one-line summary.
+- From a real Claude Code session in herdr: `delegate` → the agent ends its turn → the worker finishes → orchmcp wakes it → `wait` → a correct one-line summary.
 - Scripted MCP client: parallel jobs, `after` handoff of a report into the next brief, a follow-up turn in the same session, `result part=turn`, and two questions in one dialog (an option and free text) recorded correctly.
 - 30 unit tests: `python3 -m unittest tests.test_jobs`.

@@ -1,4 +1,4 @@
-"""Command line: `orchd mcp` for agents; `orchd status` / `orchd watch` for people."""
+"""Command line: `orchmcp mcp` for agents; `orchmcp status` / `orchmcp watch` for people."""
 
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ def load_sessions(all_: bool = False) -> list[dict]:
 
 def render(sessions: list[dict]) -> str:
     if not sessions:
-        return "No orchd jobs."
+        return "No orchmcp jobs."
     now = time.time()
     lines = []
     for s in sessions:
@@ -55,8 +55,8 @@ def render(sessions: list[dict]) -> str:
 
 
 def main(argv: list[str] | None = None) -> None:
-    ap = argparse.ArgumentParser(prog="orchd", description="Local dsh-tui workers in herdr panes, for Claude Code / Codex over MCP.")
-    ap.add_argument("--version", action="version", version=f"orchd {__version__}")
+    ap = argparse.ArgumentParser(prog="orchmcp", description="Local dsh-tui workers in herdr panes, for Claude Code / Codex over MCP.")
+    ap.add_argument("--version", action="version", version=f"orchmcp {__version__}")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("mcp", help="run the MCP server on stdio (what Claude Code / Codex start)")
     st = sub.add_parser("status", help="jobs of every requester session")
@@ -75,7 +75,7 @@ def main(argv: list[str] | None = None) -> None:
     elif args.cmd == "watch":
         try:
             while True:
-                sys.stdout.write("\x1b[H\x1b[2J" + time.strftime("orchd  %H:%M:%S\n\n") + render(load_sessions()) + "\n")
+                sys.stdout.write("\x1b[H\x1b[2J" + time.strftime("orchmcp  %H:%M:%S\n\n") + render(load_sessions()) + "\n")
                 sys.stdout.flush()
                 time.sleep(args.every)
         except KeyboardInterrupt:

@@ -1,20 +1,20 @@
-id = "orchd"
-name = "orchd"
+id = "orchmcp"
+name = "orchmcp"
 version = "0.2.0"
 min_herdr_version = "0.9.5"
-description = "Local dsh-tui workers in visible herdr panes, delegated from Claude Code / Codex through the orchd MCP server."
+description = "Local dsh-tui workers in visible herdr panes, delegated from Claude Code / Codex through the orchmcp MCP server."
 platforms = ["linux", "macos"]
 
-# The MCP server (`orchd mcp`, started by the requesting agent) does all the work.
+# The MCP server (`orchmcp mcp`, started by the requesting agent) does all the work.
 # The plugin only adds a live job list.
 [[panes]]
 id = "watch"
-title = "orchd"
+title = "orchmcp"
 placement = "tab"
-command = ["bin/orchd", "watch"]
+command = ["bin/orchmcp", "watch"]
 
 [[actions]]
 id = "watch"
-title = "orchd: job list"
+title = "orchmcp: job list"
 contexts = ["workspace"]
-command = ["sh", "-c", "exec \"${HERDR_BIN_PATH:-herdr}\" plugin pane open --plugin orchd --entrypoint watch --placement popup --width 90% --height 70% --focus"]
+command = ["sh", "-c", "exec \"${HERDR_BIN_PATH:-herdr}\" plugin pane open --plugin orchmcp --entrypoint watch --placement popup --width 90% --height 70% --focus"]

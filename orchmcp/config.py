@@ -1,4 +1,4 @@
-"""Settings: defaults merged with ~/.config/orchd/config.toml."""
+"""Settings: defaults merged with ~/.config/orchmcp/config.toml."""
 
 from __future__ import annotations
 
@@ -9,11 +9,11 @@ from pathlib import Path
 
 DEFAULTS: dict = {
     "worker": {
-        # Worker launch command; orchd appends `-- <prompt>`.
+        # Worker launch command; orchmcp appends `-- <prompt>`.
         "command": ["dsh-tui"],
         # Worker panes open at once. More delegates queue; finished, collected workers are closed to make room.
         "max_live": 4,
-        # Panes per herdr tab before a new `orchd` tab is opened.
+        # Panes per herdr tab before a new `orchmcp` tab is opened.
         "per_tab": 4,
         # Give up if the worker's session hasn't appeared after this long.
         "start_timeout_s": 90,
@@ -38,8 +38,8 @@ DEFAULTS: dict = {
     },
 }
 
-CONFIG_PATH = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "orchd" / "config.toml"
-STATE_DIR = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "orchd"
+CONFIG_PATH = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "orchmcp" / "config.toml"
+STATE_DIR = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "orchmcp"
 
 
 def load_config(path: str | Path | None = None) -> dict:

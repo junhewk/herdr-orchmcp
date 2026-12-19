@@ -340,7 +340,7 @@ class Manager:
     def _start(self, job: dict) -> None:
         brief = self._write_brief(job)
         inline = brief.stat().st_size <= INLINE_BRIEF_MAX
-        tab, pane = self._place(job["cwd"], {"ORCHD_JOB": job["id"]})
+        tab, pane = self._place(job["cwd"], {"ORCHMCP_JOB": job["id"]})
         job.update(tab=tab, pane=pane, status="starting", started=self.clock(), brief=str(brief))
         self.h.run(pane, self.adapter.launch_command(list(self.cfg["worker"]["command"]), brief, inline))
 
@@ -353,7 +353,7 @@ class Manager:
             rec = self.adapter.find_session(job["pane"])
             if rec:
                 job.update(status="working", session=rec["sessionId"], socket=rec["socketPath"])
-                for name in (f"orchd-{job['id']}", f"orchd-{self.tag}-{job['id']}"):
+                for name in (f"orchmcp-{job['id']}", f"orchmcp-{self.tag}-{job['id']}"):
                     try:
                         self.h.rename(job["pane"], name)
                         break
@@ -441,15 +441,15 @@ class Manager:
             return  # try again once it settles
         running = sum(1 for j in self.jobs.values() if j["status"] in RUNNING)
         parts = [f"{j['id']} " + ("has a question" if j["status"] == "question" else j["status"]) for j in pending]
-        text = (f"[orchd] {', '.join(parts)}" + (f" ({running} still running)" if running else "")
-                + ". Call the orchd wait tool to collect.")
+        text = (f"[orchmcp] {', '.join(parts)}" + (f" ({running} still running)" if running else "")
+                + ". Call the orchmcp wait tool to collect.")
         try:
             if parent is None:
                 raise HerdrError("no_agent", "requester pane is not a known agent")
             self.h.prompt(self.parent.pane, text)
         except HerdrError:
             try:
-                self.h.notify("orchd", text)
+                self.h.notify("orchmcp", text)
             except HerdrError:
                 pass
         self.woken = sig
@@ -491,7 +491,7 @@ class Manager:
                 pass
 
     def _place(self, cwd: str, env: dict) -> tuple[str, str]:
-        """Up to per_tab workers per `orchd` tab in a 2x2 grid, then another tab."""
+        """Up to per_tab workers per `orchmcp` tab in a 2x2 grid, then another tab."""
         per_tab = max(1, int(self.cfg["worker"]["per_tab"]))
         by_tab: dict[str, list[dict]] = {}
         for j in sorted(self.jobs.values(), key=lambda j: int(j["id"][1:])):
@@ -511,7 +511,7 @@ class Manager:
                 return tab, self.h.split(target["pane"], direction, cwd, env)
             except HerdrError:
                 continue
-        label = "orchd" + (f" {len(by_tab) + 1}" if by_tab else "")
+        label = "orchmcp" + (f" {len(by_tab) + 1}" if by_tab else "")
         return self.h.tab_create(self.parent.workspace, cwd, label, env)
 
     def _screen_tail(self, job: dict, n: int = 12) -> str:
@@ -523,7 +523,7 @@ class Manager:
 
     def _write_brief(self, job: dict) -> Path:
         c = self.cfg["context"]
-        out = [f"[orchd job {job['id']}: delegated to you by a {self.parent.agent} session in {self.parent.cwd}]", "",
+        out = [f"[orchmcp job {job['id']}: delegated to you by a {self.parent.agent} session in {self.parent.cwd}]", "",
                "## Task", job["task"]]
         if job["context"].strip():
             out += ["", "## Context from the requester", job["context"].strip()]

@@ -1,4 +1,4 @@
-"""MCP server (stdio, JSON-RPC 2.0, one message per line): the requester's view of orchd."""
+"""MCP server (stdio, JSON-RPC 2.0, one message per line): the requester's view of orchmcp."""
 
 from __future__ import annotations
 
@@ -13,12 +13,12 @@ from .jobs import JobError, Manager, _log
 PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 
 INSTRUCTIONS = """\
-orchd runs local worker agents (dsh-tui on a local model) in visible herdr panes next to you.
+orchmcp runs local worker agents (dsh-tui on a local model) in visible herdr panes next to you.
 Workers cost you no tokens: they read files, run commands and edit code themselves, and you
 get back only their final report. Use them for self-contained tasks that can run while you do
 something else, or in parallel with each other. Loop: delegate (several in one turn run in
 parallel) -> wait -> read the reports -> reply for revisions or answers -> close when done.
-If you end your turn while workers run, orchd prompts you when results are ready."""
+If you end your turn while workers run, orchmcp prompts you when results are ready."""
 
 TOOLS = [
     {
@@ -40,7 +40,7 @@ TOOLS = [
                 "files": {"type": "array", "items": {"type": "string"}, "description": "Paths the worker should look at (relative to cwd or absolute)."},
                 "after": {"type": "array", "items": {"type": "string"}, "description": "Handles of jobs that must finish first; their final reports go into this worker's brief."},
                 "cwd": {"type": "string", "description": "Working directory. Default: your project directory."},
-                "isolate": {"type": "boolean", "description": "Run in a separate git worktree on branch orchd/<session>/<handle>; you merge it afterwards."},
+                "isolate": {"type": "boolean", "description": "Run in a separate git worktree on branch orchmcp/<session>/<handle>; you merge it afterwards."},
                 "diff": {"type": "string", "description": "Include `git diff <ref>` of the working tree in the brief, e.g. \"HEAD\"."},
                 "share_conversation": {"type": "boolean", "description": "Include a digest of your recent conversation with the user (default true)."},
                 "name": {"type": "string", "description": "Short label for status lists."},
@@ -226,7 +226,7 @@ class Server:
             self.reply(mid, {
                 "protocolVersion": want if want in PROTOCOLS else PROTOCOLS[0],
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "orchd", "version": __version__},
+                "serverInfo": {"name": "orchmcp", "version": __version__},
                 "instructions": INSTRUCTIONS,
             })
         elif method == "tools/list":
@@ -248,7 +248,7 @@ class Server:
             self.reply(mid, {"content": [{"type": "text", "text": msg}], "isError": True})
         except Exception as e:
             _log(f"{name}: {traceback.format_exc()}")
-            self.reply(mid, {"content": [{"type": "text", "text": f"orchd error: {type(e).__name__}: {e}"}], "isError": True})
+            self.reply(mid, {"content": [{"type": "text", "text": f"orchmcp error: {type(e).__name__}: {e}"}], "isError": True})
 
     def serve(self) -> None:
         stop = threading.Event()

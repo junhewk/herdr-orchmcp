@@ -1,9 +1,9 @@
-# ~/.config/orchd/config.toml — every key is optional; these are the defaults.
+# ~/.config/orchmcp/config.toml — every key is optional; these are the defaults.
 
 [worker]
-command = ["dsh-tui"]     # orchd appends `-- <brief>`
+command = ["dsh-tui"]     # orchmcp appends `-- <brief>`
 max_live = 4              # worker panes open at once; more delegates queue
-per_tab = 4               # panes per `orchd` tab (2x2), then another tab
+per_tab = 4               # panes per `orchmcp` tab (2x2), then another tab
 start_timeout_s = 90      # fail a job whose dsh session hasn't appeared by then
 
 [context]
