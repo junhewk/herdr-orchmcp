@@ -62,7 +62,6 @@ class Far(Base):
         self.box_a = FakeAdapter(self.box_h)
         self.box_cfg = load_config(self.dir / "none.toml")
         self.box_cfg["worker"]["agent"] = "dsh"
-        self.box_cfg["agents"]["dsh"]["plugin"] = ""
         self.cfg["machines"]["box"] = {"ssh": "me@box.lan"}
         self.asked, self.down, self.swallow, self.during = [], False, None, None
         self.join()
@@ -436,6 +435,17 @@ class Asking(Far):
         self.assertIn("Known: box (dsh, codex).", props()["machine"]["description"])
         self.cfg["machines"].clear()
         self.assertNotIn("machine", props())
+
+    def test_dsh_profiles_there_can_be_seen_and_chosen(self):
+        self.dsh_profiles("dsh-tui", "glimmer")
+        self.far(agent="dsh", model="glimmer")
+        self.step()
+        self.assertTrue([c for c in self.box_h.calls if c[0] == "run"][-1][2].startswith("dsh --profile glimmer -- "))
+        self.assertIn("Known: box (dsh, codex; dsh models: dsh-tui, glimmer).",
+                      mcp.tools(self.m)[0]["inputSchema"]["properties"]["machine"]["description"])
+        with self.assertRaisesRegex(JobError, "there is: dsh-tui, glimmer"):
+            self.far(agent="dsh", model="nope")
+        self.assertEqual(machines.offers({"agents": ["dsh"]}), "dsh")  # an orchmcp from before v0.7.1
 
     def test_host_refuses_what_it_should(self):
         h = Host(self.make_box)

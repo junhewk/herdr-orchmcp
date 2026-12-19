@@ -19,7 +19,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import context, dsh, plugin, workers
+from . import context, dsh, workers
 from .config import STATE_DIR, load_config
 from .herdr import Herdr, HerdrError
 from .machines import DROP_S, HAND_OVER_S, HAND_OVER_TRIES, JobError, Link, Unreachable, hostname, known, machine_id, pick
@@ -81,8 +81,6 @@ class DshAdapter:
     def __init__(self, h: Herdr):
         self.h = h
         self._readers: dict[str, dsh.LogReader] = {}
-        self._streams: dict[str, list] = {}  # session -> [events so far, next `after`], from its plugin
-        self._log_only: set[str] = set()     # sessions whose plugin socket failed for good
 
     def launch_command(self, command: list[str], brief: Path, inline: bool) -> str:
         base = shlex.join([*command, "--"])
@@ -96,24 +94,7 @@ class DshAdapter:
         recs = dsh.sessions_for_pids(self.h.pids(pane))
         return recs[-1] if recs else None
 
-    def events(self, session_id: str, sock: str | None = None) -> list[dict]:
-        """The worker's turns so far: through its plugin's socket when it has one, the session log otherwise."""
-        if not sock or session_id in self._log_only:
-            return self._log_events(session_id)
-        state = self._streams.setdefault(session_id, [[], 0])
-        try:
-            new, after = plugin.events(sock, session_id, state[1])
-        except plugin.NoSession:
-            return self._log_events(session_id)  # not live in the plugin yet: try its socket again next time
-        except plugin.Unavailable as e:
-            self._log_only.add(session_id)
-            _log(f"events of {session_id} from the session log, not the plugin: {e}")
-            return self._log_events(session_id)
-        state[0].extend(new)
-        state[1] = after
-        return state[0]
-
-    def _log_events(self, session_id: str) -> list[dict]:
+    def events(self, session_id: str) -> list[dict]:
         r = self._readers.get(session_id)
         if r is None:
             path = dsh.find_log(session_id)
@@ -125,12 +106,7 @@ class DshAdapter:
     def inject(self, socket_path: str, text: str) -> None:
         dsh.inject(socket_path, text)
 
-    def answer(self, pane: str, questions: list[dict], answers: list[str], sock: str | None = None) -> None:
-        if sock:
-            try:
-                return plugin.answer(sock, questions, answers)
-            except plugin.Unavailable as e:
-                _log(f"answering {pane} with keys, not the plugin: {e}")
+    def answer(self, pane: str, questions: list[dict], answers: list[str]) -> None:
         for i, plan in enumerate(dsh.answer_keys(questions, answers)):
             if i:
                 time.sleep(0.8)
@@ -158,12 +134,18 @@ class Dsh(workers.Worker):
         super().__init__(manager.h, "dsh", spec)
         self.m = manager
 
-    def command(self, job):
-        return [*(self.spec.get("command") or self.m.cfg["agents"]["dsh"]["command"]), *(self.spec.get("args") or []),
-                *((self.spec.get("read_only_args") or []) if job.get("read_only") else [])]
+    def supports(self, what):
+        return what == "model"
 
-    def prepare(self, job):
-        return self.m._with_plugin(job, self.command(job))
+    def models(self):
+        return dsh.profiles()
+
+    def command(self, job):
+        # The dsh-tui launcher only opens its own profile; dsh opens any.
+        own = (["dsh", "--profile", job["model"]] if job.get("model") else
+               self.spec.get("command") or self.m.cfg["agents"]["dsh"]["command"])
+        return [*own, *(self.spec.get("args") or []),
+                *((self.spec.get("read_only_args") or []) if job.get("read_only") else [])]
 
     def start(self, job, command, brief, inline):
         self.h.run(job["pane"], self.m.adapter.launch_command(command, brief, inline))
@@ -173,8 +155,7 @@ class Dsh(workers.Worker):
         return {"session": rec["sessionId"], "socket": rec["socketPath"]} if rec else None
 
     def events(self, job) -> list[dict]:
-        """The job's events, through its plugin's answer socket when it has one."""
-        return self.m.adapter.events(job["session"], job.get("answer_socket")) if job["session"] else []
+        return self.m.adapter.events(job["session"]) if job["session"] else []
 
     def turns(self, job, state=None):
         return dsh.turns(self.events(job))
@@ -251,7 +232,7 @@ class Manager:
                 "id": jid, "uid": uid, **who, "name": (name or "").strip(), "task": task.strip(), "context": notes or "",
                 "files": list(files or []), "after": [], "cwd": cwd, "branch": None, "isolate": bool(isolate),
                 "diff": None, "share_conversation": False, **FAR,
-                "status": "queued", "pane": None, "tab": None, "session": None, "record": None, "socket": None, "answer_socket": None,
+                "status": "queued", "pane": None, "tab": None, "session": None, "record": None, "socket": None,
                 "target": 1, "result": None, "question": None, "delivered": False, "error": None,
                 "cancel_requested": False, "created": self.clock(), "started": None, "finished": None,
                 "brief": None, "missing_since": None, **more,
@@ -312,20 +293,16 @@ class Manager:
                 if len(ans) != len(questions):
                     raise JobError(f"{jid} asked {len(questions)} question(s); got {len(ans)} answer(s)")
                 call = job["question"]["call"]
-                refused = None
-                try:
-                    self.adapter.answer(job["pane"], questions, ans, job.get("answer_socket"))
-                except plugin.Refused as e:
-                    refused = e
-                recorded = dsh.wait_for(lambda: dsh.question_answer(worker.events(job), call),
-                                        1 if refused else 6, 0.4)
-                if refused and not recorded:
-                    raise JobError(f"{jid} did not take the answer: {refused}. Call wait to see where it is now")
+                recorded = dsh.question_answer(worker.events(job), call)
+                late = recorded is not None  # by hand, in the pane: keys would land somewhere else now
+                if not late:
+                    self.adapter.answer(job["pane"], questions, ans)
+                    recorded = dsh.wait_for(lambda: dsh.question_answer(worker.events(job), call), 6, 0.4)
                 job.update(status="working", question=None, delivered=False)
                 self._save()
                 out = self.view(job)
                 out["recorded_answer"] = recorded or "(not seen in the session log yet)"
-                if refused:
+                if late:
                     out["error"] = "already answered in the worker's pane; your answer was not used"
                 return out
             gave_up = st == "failed" and not job["error"] and self.h.pane(job["pane"])  # said so itself; may be told how
@@ -742,6 +719,9 @@ class Manager:
             v = given or (r.get(what) if own else "") or worker.spec.get(what) or ""
             if v and not worker.supports(what):
                 raise JobError(f"orchmcp can't set the {what} for {name}; set it in {name} itself, or in args under [agents.{name}]")
+            names = worker.models() if v and what == "model" else None
+            if names is not None and v not in names:
+                raise JobError(f"for {name}, `model` is a dsh-tui profile, and there is none named {v!r}; there is: {', '.join(names) or 'none'}")
             out[what] = str(v)
         return out
 
@@ -754,21 +734,6 @@ class Manager:
                 raise JobError(f"unknown agent {name!r}; known: {', '.join(dict.fromkeys([*self.cfg['agents'], *workers.HERDR_KINDS]))}")
             self._workers[name] = w
         return self._workers[name]
-
-    def _with_plugin(self, job: dict, command: list[str]) -> tuple[list[str], dict]:
-        """Load dsh-orchmcp into this worker, if there is one, and give it a socket to answer on."""
-        setting = self.cfg["agents"].get(job["agent"], {}).get("plugin", self.cfg["agents"]["dsh"]["plugin"])
-        if not (setting and plugin.installed()):
-            entry = plugin.find(setting)
-            overlay = self.state_dir / "dsh-orchmcp.yml"
-            patched = plugin.with_overlay(command, overlay) if entry else None
-            if not patched:
-                return command, {}
-            plugin.write_overlay(overlay, entry)
-            command = patched
-        sock = plugin.new_socket(self.state_dir / "sockets" / f"{self.tag}-{job['id']}.sock")
-        job["answer_socket"] = str(sock)
-        return command, {plugin.SOCKET_ENV: str(sock)}
 
     def _refresh(self, job: dict, agents: dict) -> bool:
         st = job["status"]
@@ -960,8 +925,6 @@ class Manager:
         if job["pane"]:
             self._worker(job).closed(job, last=not any(
                 j is not job and j["cwd"] == job["cwd"] and j["status"] in LIVE and not j["machine"] for j in self.jobs.values()))
-        if job.get("answer_socket"):  # closing the pane kills dsh before it can clean up
-            Path(job["answer_socket"]).unlink(missing_ok=True)
 
     def _place(self, cwd: str, env: dict) -> tuple[str, str]:
         """Up to per_tab workers per `orchmcp` tab in a 2x2 grid, then another tab."""

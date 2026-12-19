@@ -285,6 +285,12 @@ class _Visitor:
         pass
 
 
+def offers(about: dict) -> str:
+    """A machine's agents, and its dsh profiles if it has several, from its answer to hello."""
+    more = about.get("dsh_profiles")  # not sent before v0.7.1
+    return ", ".join(about.get("agents") or []) + (f"; dsh models: {', '.join(more)}" if more else "")
+
+
 def survey(machines: dict[str, dict], state_dir: Path) -> dict[str, dict]:
     """Each machine's answer to hello, or {"problem": ...}."""
     out: dict[str, dict] = {}

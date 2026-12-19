@@ -46,8 +46,7 @@ herdr plugin install junhewk/herdr-orchmcp
 This links the `orchmcp` command into `~/.local/bin` and registers its MCP server with Claude Code and
 Codex, whichever you have. Start a new session of your main agent and it has the tools.
 
-It uses the agents you already have, so there is nothing else to set up. (For dsh-tui there is an
-[optional plugin](#dsh-tui).)
+It uses the agents you already have, so there is nothing else to set up.
 
 - **Check or repeat the setup:** `~/.local/bin/orchmcp setup`. Run it again after installing another agent. It adds what is missing and leaves your own settings alone.
 - **Update:** `herdr plugin update orchmcp`
@@ -73,7 +72,7 @@ it is idle.
 |---|---|---|---|---|
 | `claude` | its transcript | yes | both | edit tools are off (shell stays on) |
 | `codex` | its rollout file | yes | both | read-only sandbox |
-| `dsh` ([dsh-tui](#dsh-tui)) | its plugin, or its log | yes | set in dsh-tui | they are told not to |
+| `dsh` ([dsh-tui](#dsh-tui)) | its log | yes | model, as a [profile](#dsh-tui) | they are told not to |
 | `hermes` | its database | yes | both | they are told not to |
 | `opencode` | its database | yes | model | its `plan` agent |
 | `pi` | its session file | yes | both | edit tools are off (shell stays on) |
@@ -94,15 +93,16 @@ The first six were tested live, as was the report-file way, but `agy` itself has
 
 ### dsh-tui
 
-dsh-tui asks its questions in a dialog that other programs can't reach. The optional
-[dsh-orchmcp](https://github.com/junhewk/dsh-orchmcp) plugin lets orchmcp answer them directly, and read results from
-dsh-tui instead of its log file:
+dsh keeps its default model in a profile, so for `dsh` the `model` is the name of a profile that opens dsh-tui. Ask
+for it (*"use dsh with glimmer on workbox"*), or make it your default:
 
-```sh
-dsh plugin --profile dsh-tui add github:junhewk/dsh-orchmcp
+```toml
+[agents.dsh]
+model = "glimmer"     # starts `dsh --profile glimmer`; without it, `dsh-tui`
 ```
 
-Without it, orchmcp types the answer into the dialog, and you need `zstd` to read the log.
+Your main agent sees the profiles of each machine. orchmcp reads results from dsh's session log, which needs `zstd`,
+and types its answers into dsh-tui's question dialog.
 
 ## Roles
 
@@ -142,7 +142,7 @@ laptop:   Claude Code / Codex ─▶ orchmcp ─▶ panes on the laptop
 3. Check them: `orchmcp machines`
 
    ```
-   workbox: ready; orchmcp 0.7.0; agents: claude, codex, opencode
+   workbox: ready; orchmcp 0.7.1; agents: claude, codex, opencode
    ```
 
 Then ask for it (*"on workbox"*), or give a role a home of its own: `[roles.reviewer]` `machine = "workbox"`.
@@ -223,8 +223,8 @@ The design, and the facts about each agent it rests on, are in [docs/SPEC.md](do
 
 ## Limitations
 
-- **Not yet run on a Mac.** It is developed on Linux; its tests also pass on Python 3.9, the version macOS ships.
-- **dsh-tui without its plugin: answering a question types into its dialog.** It's a narrow, verified key sequence, but it is still typing, and several options of a multi-select question are recorded as free text.
+- **Less tested on a Mac.** It is developed on Linux. On macOS 27, its tests pass with the Python that comes with it, and Claude Code, Codex and Hermes have run as workers, as has dsh-tui on a Linux machine from there. The other agents haven't been tried on a Mac.
+- **Answering a question from dsh-tui types into its dialog.** It's a narrow, verified key sequence, but it is still typing, and several options of a multi-select question are recorded as free text.
 - **Slash commands can't be injected.** Every job gets a fresh pane and session instead of `/new`, and follow-ups continue that session.
 - **Waking the main agent submits a prompt to its pane.** If you're typing there at that moment, the two can mix. Set `[wake]` `enabled = false` to rely on `wait` only.
 - **The list of changed files holds only changes made through an agent's edit tools,** not those made by shell commands.
@@ -238,7 +238,10 @@ bin/orchmcp setup && herdr plugin link .
 python3 -m unittest tests.test_jobs tests.test_workers tests.test_machines
 ```
 
-A dsh-orchmcp checkout next to it is used if the plugin isn't installed in dsh-tui. Session state is kept in
+To release, set the same version in `herdr-plugin.toml` and `orchmcp/__init__.py` (a test compares them) and push to
+`main`. `herdr plugin update` and the [herdr marketplace](https://herdr.dev/plugins/) both follow that branch.
+
+Session state is kept in
 `~/.local/state/orchmcp/`, one file per main-agent session, so a restarted server picks its jobs back up.
 
 ```
@@ -248,7 +251,6 @@ orchmcp/workers.py   Codex, Claude Code, pi, OpenCode, Hermes, and any other her
 orchmcp/machines.py  other machines: the SSH connection, and keeping our copies of their jobs current
 orchmcp/host.py      `orchmcp host`: the other end of it
 orchmcp/dsh.py       dsh-tui adapter: inject socket, session log, question keys
-orchmcp/plugin.py    dsh-orchmcp client: load the plugin into workers, answers and events over its socket
 orchmcp/context.py   conversation digest, git diff, worktrees
 orchmcp/herdr.py     herdr CLI wrapper
 orchmcp/cli.py       orchmcp mcp | setup | machines | status | watch

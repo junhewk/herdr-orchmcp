@@ -59,7 +59,7 @@ def render(sessions: list[dict]) -> str:
 def show_machines() -> int:
     from .config import load_config
     from .herdr import Herdr
-    from .machines import known, survey
+    from .machines import known, offers, survey
     machines = known(load_config(), Herdr())
     if not machines:
         print("No other machines. Add one with: herdr machine add <ssh name>")
@@ -67,7 +67,7 @@ def show_machines() -> int:
     found = survey(machines, STATE_DIR)
     for name, r in found.items():
         print(f"{name}: " + (f"PROBLEM: {r['problem']}" if "problem" in r else
-                             f"ready; orchmcp {r['version']}; agents: {', '.join(r['agents']) or 'none found'}" + (f"; default: {r['default']}" if r["default"] else "")))
+                             f"ready; orchmcp {r['version']}; agents: {offers(r) or 'none found'}" + (f"; default: {r['default']}" if r["default"] else "")))
     return 1 if any("problem" in r for r in found.values()) else 0
 
 

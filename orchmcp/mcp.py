@@ -11,6 +11,7 @@ import traceback
 
 from . import __version__, workers
 from .jobs import JobError, Manager, _log
+from .machines import offers
 
 PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 
@@ -52,7 +53,7 @@ TOOLS = [
                 "name": {"type": "string", "description": "Short label for status lists."},
                 "agent": {"type": "string", "description": "Which agent does it."},
                 "role": {"type": "string", "description": "worker (default): does the task. planner: changes nothing, returns steps ready to delegate. reviewer: changes nothing, returns findings and a verdict."},
-                "model": {"type": "string", "description": "Model, in the agent's own naming. Default: the agent's own setting. Not for dsh."},
+                "model": {"type": "string", "description": "Model, in the agent's own naming. Default: the agent's own setting. For dsh: the name of a dsh-tui profile."},
                 "effort": {"type": "string", "description": "Reasoning effort, e.g. high or max, for agents that have it."},
                 "machine": {"type": "string", "description": "Run it on another of the user's machines, with the agents and files there. The worker changes that machine's copy of the project; nothing is copied back or forth except the brief (with `diff`: your changes here) and the report. cwd: a folder there; default: the same folder under its home."},
             },
@@ -144,10 +145,12 @@ def tools(m: Manager) -> list[dict]:
          " Name the one the user asked for, or else pick one that suits the task.")
         + (f" The user has chosen one for these roles, so leave it out there: {', '.join(mine)}." if mine else "")
         + f" Installed here: {', '.join(workers.available(m.cfg)) or 'none found'}. Other agents herdr can start (cursor, copilot, ...) work too.")
+    if names := workers.dsh_profiles(m.cfg):
+        p["model"]["description"] += f" Here: {', '.join(names)}."
     others, seen = m.machines(), m.seen_machines()
     if others:
         p["machine"]["description"] += " Known: " + "; ".join(
-            n + (f" ({', '.join(seen[n]['agents'])})" if seen.get(n, {}).get("agents") else "") for n in others) + ". Default: this machine."
+            n + (f" ({offers(seen[n])})" if seen.get(n, {}).get("agents") else "") for n in others) + ". Default: this machine."
     else:
         del p["machine"]
     own = [r for r in m.cfg["roles"] if r not in ("worker", "planner", "reviewer")]

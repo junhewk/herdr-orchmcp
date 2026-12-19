@@ -11,7 +11,6 @@ Everything here uses what dsh-tui 0.21 already ships:
   tool/result, turn/end {reason}. The final answer is the last assistant text of a turn.
 - questions: an `ask_user_question` tool/call without a tool/result. The dialog takes
   keys: arrows pick an option; text typed on the "Custom answer" row is free text.
-  Workers that run the dsh-orchmcp plugin are answered through it instead (plugin.py).
 """
 
 from __future__ import annotations
@@ -24,17 +23,29 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .plugin import option_index, to_answer
-
 INJECT_DIR = Path.home() / ".dsh-tui" / "inject"
 SERVERS_FILE = INJECT_DIR / "servers.json"
 SESSIONS_DIR = Path.home() / ".dsh" / "sessions"
+PROFILES_DIR = Path(os.environ.get("DSH_HOME") or Path.home() / ".dsh") / "profiles"
+TUI_BUNDLE = "@deepseek-harness-tui/dsh-tui"
 
 # Tools whose calls change files; read-only and shell tools are not counted.
 WRITE_TOOLS = {"edit", "write", "apply_patch"}
 
 
 # -- discovery ------------------------------------------------------------------
+
+
+def profiles() -> list[str]:
+    """The dsh profiles that open dsh-tui. A profile is where dsh keeps its default model."""
+    out = []
+    for p in sorted(PROFILES_DIR.glob("*/package.json")):
+        try:
+            if TUI_BUNDLE in json.loads(p.read_text())["dsh"]["profile"]["bundles"]:
+                out.append(p.parent.name)
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return out
 
 
 def sessions_for_pids(pids: set[int]) -> list[dict]:
@@ -82,10 +93,27 @@ def answer_keys(questions: list[dict], answers: list[str]) -> list[list[tuple[st
         idx = None if q.get("multi_select") else option_index(a, options)
         steps: list[tuple[str, str]] = [("keys", "down")] * (idx if idx is not None else len(options))
         if idx is None:
-            steps.append(("text", ", ".join(to_answer(q, a)["selected"]) or a))
+            steps.append(("text", spelled_out(a, options) if q.get("multi_select") else a))
         steps.append(("keys", "enter"))
         plans.append(steps)
     return plans
+
+
+def option_index(answer: str, options: list[str]) -> int | None:
+    a = answer.strip().lower()
+    for i, label in enumerate(options):
+        if a == label.strip().lower():
+            return i
+    if a.isdigit() and 1 <= int(a) <= len(options):
+        return int(a) - 1
+    return None
+
+
+def spelled_out(answer: str, options: list[str]) -> str:
+    """One or more options, comma-separated, by label or number, as their labels. Anything else stays as it is."""
+    one = option_index(answer, options)
+    picks = [one] if one is not None else [option_index(part, options) for part in answer.split(",") if part.strip()]
+    return ", ".join(options[i] for i in dict.fromkeys(picks)) if picks and None not in picks else answer
 
 
 # -- output ---------------------------------------------------------------------

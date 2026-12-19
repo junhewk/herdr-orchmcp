@@ -13,14 +13,13 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from . import plugin, workers
+from . import workers
 from .compat import tomllib
 from .config import CONFIG_PATH, load_config
 from .herdr import Herdr
 from .machines import known
 
 LAUNCHER = Path(__file__).resolve().parents[1] / "bin" / "orchmcp"
-DSH_PLUGIN = "dsh plugin --profile dsh-tui add github:junhewk/dsh-orchmcp"
 
 # Codex hides the environment from MCP servers and limits each call, so both are spelled out:
 # how to reach herdr, where to open panes, which pane to wake, SSH keys for other
@@ -46,8 +45,6 @@ def main() -> int:
     say(f"agents it can use as workers: {', '.join(found) or 'none found'}" + (f"; default: {default}" if default else ""))
     if default and default not in found:
         say(f'{default} is not on your PATH; it is your default in {CONFIG_PATH}')
-    if "dsh" in found and not plugin.installed() and not plugin.find("auto"):
-        say(f"for dsh-tui workers, to answer their questions without typing: {DSH_PLUGIN}")
     others = known(cfg, Herdr())
     if others:
         say(f"other machines it can use: {', '.join(others)}; check them with: {link} machines")

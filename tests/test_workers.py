@@ -407,6 +407,35 @@ class Common(Agents):
         self.cfg["agents"]["dsh"]["read_only_args"] = ["--safe"]
         self.assertEqual([self.m._worker({"agent": "dsh"}).command({"read_only": r}) for r in (True, False)], [["dsh-tui", "--safe"], ["dsh-tui"]])
 
+    def test_dsh_model_is_a_dsh_tui_profile(self):
+        self.dsh_profiles("glimmer", "dsh-tui")
+        self.dsh_profiles("web", bundle="@deepseek-ai/dsh-web-app")
+        (self.dir / "profiles/broken").mkdir()
+        (self.dir / "profiles/broken/package.json").write_text("[")
+        job, cmd = self.start("dsh", model="glimmer")
+        self.assertTrue(cmd.startswith('dsh --profile glimmer -- "$(cat '), cmd)
+        self.assertEqual(job["model"], "glimmer")
+        for wrong in ("web", "broken", "qwen4"):  # before a pane opens
+            with self.assertRaisesRegex(JobError, f"none named '{wrong}'; there is: dsh-tui, glimmer"):
+                self.m.delegate("x", agent="dsh", model=wrong)
+        with self.assertRaisesRegex(JobError, "can't set the effort for dsh"):
+            self.m.delegate("x", agent="dsh", effort="max")
+        self.assertTrue(self.start("dsh")[1].startswith('dsh-tui -- "$(cat '))
+        self.cfg["roles"]["reviewer"].update(agent="dsh", model="glimmer")
+        self.assertTrue(self.start(None, role="reviewer")[1].startswith("dsh --profile glimmer -- "))
+        self.cfg["agents"]["dsh"]["model"] = "glimmer"  # the user's default
+        self.assertTrue(self.start("dsh")[1].startswith("dsh --profile glimmer -- "))
+
+    def test_the_tool_names_dsh_profiles_when_there_is_a_choice(self):
+        def said():
+            return mcp.tools(self.m)[0]["inputSchema"]["properties"]["model"]["description"]
+        self.dsh_profiles("dsh-tui")
+        self.assertNotIn("Here:", said())
+        self.dsh_profiles("glimmer")
+        self.assertIn("Here: dsh-tui, glimmer.", said())
+        with mock.patch.object(workers, "available", lambda cfg: ["codex"]):
+            self.assertNotIn("Here:", said())
+
     def test_reviewer_does_not_get_the_conversation(self):
         self.cfg["context"]["share_conversation"] = True
         shared = [self.start("pi", **kw)[0]["share_conversation"] for kw in ({}, {"role": "planner"}, {"role": "reviewer"}, {"role": "reviewer", "share_conversation": True})]
@@ -491,11 +520,11 @@ class Common(Agents):
 
     def test_dsh_settings_from_before_they_moved(self):
         p = self.dir / "old.toml"
-        p.write_text('[worker]\ncommand = ["dst"]\nplugin = ""\n')
-        self.assertEqual(load_config(p)["agents"]["dsh"], {"command": ["dst"], "plugin": ""})
+        p.write_text('[worker]\ncommand = ["dst"]\n')
+        self.assertEqual(load_config(p)["agents"]["dsh"], {"command": ["dst"]})
         p.write_text('[worker]\ncommand = ["dst"]\n[agents.dsh]\ncommand = ["mine"]\n')
         cfg = load_config(p)
-        self.assertEqual(cfg["agents"]["dsh"], {"command": ["mine"], "plugin": "auto"})
+        self.assertEqual(cfg["agents"]["dsh"], {"command": ["mine"]})
         self.assertNotIn("command", cfg["worker"])
 
     def test_config_adds_agents_and_roles(self):

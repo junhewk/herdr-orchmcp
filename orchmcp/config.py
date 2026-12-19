@@ -28,9 +28,7 @@ DEFAULTS: dict = {
         "claude": {"args": ["--permission-mode", "auto", "--disallowedTools", "AskUserQuestion,EnterPlanMode"],
                    "read_only_args": ["--disallowedTools", "Edit,Write,NotebookEdit"]},
         "codex": {"read_only_args": ["--sandbox", "read-only", "--ask-for-approval", "never"]},
-        # plugin: dsh-orchmcp. "auto" uses the one installed in the dsh-tui profile, or else a checkout next to this
-        # one; or give a checkout's path, used when none is installed; "" turns it off.
-        "dsh": {"command": ["dsh-tui"], "plugin": "auto"},
+        "dsh": {"command": ["dsh-tui"]},
         "hermes": {"command": ["hermes", "chat"], "args": ["--source", "tool"]},
         "opencode": {"read_only_args": ["--agent", "plan"]},
         "pi": {"read_only_args": ["--exclude-tools", "edit,write"]},
@@ -95,8 +93,7 @@ def load_config(path: str | Path | None = None) -> dict:
                     cfg[section].setdefault(key, {}).update(v)
                 else:
                     cfg[section][key] = v
-        for key in ("command", "plugin"):  # where dsh-tui's settings were before v0.7
-            old = cfg["worker"].pop(key, None)
-            if old is not None and key not in user.get("agents", {}).get("dsh", {}):
-                cfg["agents"]["dsh"][key] = old
+        old = cfg["worker"].pop("command", None)  # where dsh-tui's was before v0.7
+        if old is not None and "command" not in user.get("agents", {}).get("dsh", {}):
+            cfg["agents"]["dsh"]["command"] = old
     return cfg

@@ -14,8 +14,8 @@ start_timeout_s = 90      # fail a job whose session hasn't appeared by then
 # kind = "opencode"
 # model = "local/qwen4-35b-a3b"
 
-# [agents.dsh]            # dsh-tui also has: plugin = dsh-orchmcp if installed there, or a checkout next to this repo ("auto"),
-# plugin = "auto"         # a checkout's path, or "" for off
+# [agents.dsh]
+# model = "glimmer"       # for dsh: a profile that opens dsh-tui (`dsh --profile glimmer`)
 
 # [roles.reviewer]        # worker, planner, reviewer, or a role of your own
 # agent = "codex"         # also: model, effort, read_only, share_conversation, instructions

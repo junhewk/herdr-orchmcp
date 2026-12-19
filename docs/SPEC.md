@@ -25,7 +25,7 @@ results, no screen reading, and no CLI output to parse.
 | The inject socket ignores the home screen and runs no slash commands | Each job starts with `dsh-tui -- "<brief>"`; there is no `/new` |
 | The session log `session.v4.jsonl.zstd` is written per event and readable live | Completion = `turn/end`; final answer = the last assistant text of the turn; files = edit/write/apply_patch calls |
 | Questions are `ask_user_question` tool calls with structured options; herdr shows `blocked` | Questions reach the main agent with their options. Answers are keys in the dialog: arrows for an option, the custom row for free text. Typed text on an option row is recorded as that option plus the text, so it isn't used |
-| dsh asks listeners of `user-questions/request` in turn, all with the same request object | The dsh-orchmcp plugin adds an abort signal, lets the dialog open, and races it against its socket. When orchmcp wins, the dialog closes and the answer is recorded natively |
+| dsh keeps the default model in a profile. The `dsh-tui` launcher only opens its own; `dsh --profile <name>` opens any | For dsh, `model` is a profile that has dsh-tui's bundle. A job with one starts as `dsh --profile <name> -- "<brief>"` |
 | dsh-tui's "never ask for approval" policy line makes small models think questions are banned | The brief states that questions are still allowed |
 | herdr `agent prompt` works on Claude/Codex panes; Claude Code exports `CLAUDE_CODE_SESSION_ID` and `HERDR_PANE_ID` to MCP servers | Wake by prompt; the conversation digest comes from `~/.claude/projects/*/<session>.jsonl` |
 | Codex (0.177.4) strips `HERDR_*` from MCP servers unless `env_vars` lists them, names itself in `initialize`, and sends its session id as `_meta.threadId` with each tool call | The session id arrives late: it is used for the digest (`~/.codex/sessions/**/rollout-*-<id>.jsonl`), never for the state file, which is named after the pane |
@@ -75,7 +75,7 @@ One Manager per MCP server process (= one requester session). Its state is saved
 `~/.local/state/orchmcp/sessions/<session>.json`, and a restarted server reloads it.
 
 Job: `id` (w1…), `uid`, `agent`, `role`, `read_only`, `model`, `effort`, `task`, `context`, `files`, `after`, `cwd`, `branch?`, `status`, `pane`, `tab`,
-`session`, `machine?`, `via?`, `offered`, `sent`, `away?`, `drop`, `news`, `unseen`, `record?`, `socket?`, `answer_socket?`, `reports?`, `target` (the turn being awaited), `result` {turn, final, reason, model, files,
+`session`, `machine?`, `via?`, `offered`, `sent`, `away?`, `drop`, `news`, `unseen`, `record?`, `socket?`, `reports?`, `target` (the turn being awaited), `result` {turn, final, reason, model, files,
 tool_calls, seconds}, `question` {call, questions}, `delivered`, `error`, `brief`.
 
 Status: `queued → starting → working ⇄ question → done → (reply) working … → closed`. `starting` and
@@ -83,23 +83,6 @@ Status: `queued → starting → working ⇄ question → done → (reply) worki
 (start timeout, pane closed, worker exited, dependency failed, or its turn ended in an error or with
 `FAILED:`, after which `reply`, or the user in the pane, can continue it) or `cancelled`. Cancelling a
 job that is still starting closes its pane.
-
-## The worker plugin
-
-If dsh-orchmcp is installed in the dsh-tui profile, dsh-tui loads it by itself. Otherwise, with a checkout
-(`plugin` under `[agents.dsh]`), a worker starts as `dsh-tui --patch ~/.local/state/orchmcp/dsh-orchmcp.yml -- …`. Either
-way the worker gets `ORCHMCP_SOCKET`, a path of its own, without which the plugin does nothing. `reply`
-sends the answer there, and the monitor reads the session's events from it, each time only what is
-new. The protocol is in the plugin's README.
-
-Events: they have the log file's shape, so both sources go through the same parser. If the session
-isn't live, read the log this time; if the plugin is unreachable or too old, read the log from then on.
-
-Answers:
-
-- **Plugin unreachable, or it can't help** (no socket, other protocol version, `unsupported`): type the answer into the dialog.
-- **Plugin refuses, or doesn't reply:** never type, because the dialog may be gone and the keys would land elsewhere. If the log shows an answer, report that one; otherwise `reply` fails and the question stays.
-- The socket file is deleted when the pane closes: that kills dsh before the plugin can do it.
 
 ## Install
 
@@ -123,12 +106,12 @@ registration or a file of that name that isn't ours stays as it is.
 
 - From a real Claude Code session in herdr: `delegate` → the agent ends its turn → the worker finishes → orchmcp wakes it → `wait` → a correct one-line summary.
 - Scripted MCP client: parallel jobs, `after` handoff of a report into the next brief, a follow-up turn in the same session, `result part=turn`, and two questions in one dialog (an option and free text) recorded correctly.
-- v0.3: the same with the plugin: a multi-select answer recorded as options, and a late `reply` after a hand answer reported as such.
-- v0.4: a job run from the plugin's events alone folds to the same turns as the log; a `codex exec` session delegates, and the worker answers from the conversation digest.
-- Install: the real `herdr plugin install`, `update` and `dsh plugin add` in empty homes, then a live worker on the installed plugin.
+- v0.4: a `codex exec` session delegates, and the worker answers from the conversation digest.
+- Install: the real `herdr plugin install`, and `update` in empty homes.
 - v0.5, per agent (Claude Code, Codex, pi, OpenCode, Hermes, report file): task, follow-up, question, answer, cancel, continue. Reviewers of four agents could not write. An OpenCode planner, pi worker and Codex reviewer ran in a row through `after`.
 - v0.5: a Claude Code reviewer, started through orchmcp, reviewed the change itself; its ten findings are fixed and tested. In v0.6 another one found eight; the same.
 - v0.5.1: the same on Python 3.9, which macOS ships.
-- v0.6, from one Linux machine to another over real SSH: a Codex job there, its report used by a local dsh job, a follow-up through a killed connection, a result collected by a restarted requester, cancel, close, and Claude Code stopping at its trust prompt there. Not yet run from or to a Mac.
+- v0.6, from one Linux machine to another over real SSH: a Codex job there, its report used by a local dsh job, a follow-up through a killed connection, a result collected by a restarted requester, cancel, close, and Claude Code stopping at its trust prompt there.
 - v0.7: no built-in default agent.
-- 112 unit tests: `python3 -m unittest tests.test_jobs tests.test_workers tests.test_machines`.
+- v0.7.1: for dsh, `model` chooses the profile; machines tell each other which they have. The dsh plugin of v0.3 (dsh-orchmcp) is gone: typed answers and the session log do. Run on a Mac (macOS 27, Python 3.9.6): the unit tests, jobs there with Claude Code, Codex and Hermes, and dsh jobs on a Linux machine with a profile, a question answered by typing, and a follow-up.
+- 105 unit tests: `python3 -m unittest tests.test_jobs tests.test_workers tests.test_machines`.

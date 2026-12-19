@@ -10,7 +10,7 @@ which is where the exact final message, the changed files and the end of a turn 
 - hermes    ~/.hermes/state.db, found by the marker (herdr shows it idle while it works)
 
 Any other agent herdr can start (agy, cursor, copilot, ...) writes its report to a file instead.
-dsh-tui has its own ways in: dsh.py and plugin.py.
+dsh-tui has its own ways in: dsh.py.
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ from pathlib import Path
 
 from . import context
 from .compat import tomllib
-from .dsh import Turn, _json, _touched
+from .dsh import Turn, _json, _touched, profiles
 from .herdr import Herdr, HerdrError
 
 # `herdr agent start --kind`, herdr 0.9.5
@@ -87,6 +87,10 @@ class Worker:
 
     def supports(self, what: str) -> bool:
         return bool({"model": self.model_flags, "effort": self.effort_flags}[what])
+
+    def models(self) -> list[str] | None:
+        """The only names `model` can have, or None if just the agent knows."""
+        return None
 
     def prepare(self, job: dict) -> tuple[list[str], dict]:
         """The command, and environment for its pane."""
@@ -481,6 +485,12 @@ def make(h: Herdr, name: str, spec: dict, clock=time.time) -> Worker | None:
 def available(cfg: dict) -> list[str]:
     """Agents whose command is on PATH, for the tool description."""
     return [name for name in cfg["agents"] if installed(cfg, name)]
+
+
+def dsh_profiles(cfg: dict) -> list[str]:
+    """What `model` can be for dsh, if there is a choice."""
+    found = profiles() if "dsh" in available(cfg) else []
+    return found if len(found) > 1 else []
 
 
 def installed(cfg: dict, name: str) -> bool:

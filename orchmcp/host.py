@@ -53,7 +53,8 @@ class Host:
             raise JobError("bad session key")
         self.you = you
         self.m = self.make(Parent(None, None, None, cwd, agent, name=key, machine=machine), session)
-        return {"version": __version__, "agents": workers.available(self.m.cfg), "default": self.m.cfg["worker"]["agent"]}
+        return {"version": __version__, "agents": workers.available(self.m.cfg),
+                "dsh_profiles": workers.dsh_profiles(self.m.cfg), "default": self.m.cfg["worker"]["agent"]}
 
     def check(self, cwd: str, agent: str | None, role: str, spec: dict, model: str | None, effort: str | None,
               isolate: bool = False) -> dict:
