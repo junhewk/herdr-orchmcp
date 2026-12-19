@@ -11,6 +11,9 @@ DEFAULTS: dict = {
     "worker": {
         # Worker launch command; orchmcp appends `-- <prompt>`.
         "command": ["dsh-tui"],
+        # The dsh-orchmcp plugin, for answering questions without typing: "auto" uses a checkout next to
+        # this one if there is one; or give its path; "" turns it off.
+        "plugin": "auto",
         # Worker panes open at once. More delegates queue; finished, collected workers are closed to make room.
         "max_live": 4,
         # Panes per herdr tab before a new `orchmcp` tab is opened.

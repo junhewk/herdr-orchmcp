@@ -11,6 +11,7 @@ Everything here uses what dsh-tui 0.21 already ships:
   tool/result, turn/end {reason}. The final answer is the last assistant text of a turn.
 - questions: an `ask_user_question` tool/call without a tool/result. The dialog takes
   keys: arrows pick an option; text typed on the "Custom answer" row is free text.
+  Workers that run the dsh-orchmcp plugin are answered through it instead (plugin.py).
 """
 
 from __future__ import annotations
@@ -22,6 +23,8 @@ import subprocess
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from .plugin import option_index, to_answer
 
 INJECT_DIR = Path.home() / ".dsh-tui" / "inject"
 SERVERS_FILE = INJECT_DIR / "servers.json"
@@ -70,28 +73,19 @@ def answer_keys(questions: list[dict], answers: list[str]) -> list[list[tuple[st
 
     An answer that names an option (label, case-insensitive, or its 1-based number) is picked
     with arrow keys. Anything else goes on the "Custom answer" row below the options, so it is
-    not recorded as the highlighted option. Multi-select questions always take free text.
+    not recorded as the highlighted option. Multi-select questions always take free text, with
+    the options spelled out: the worker would have to guess what a number meant.
     """
     plans = []
     for q, a in zip(questions, answers):
         options = [str(o.get("label", "")) for o in q.get("options") or []]
-        idx = None if q.get("multi_select") else _option_index(a, options)
+        idx = None if q.get("multi_select") else option_index(a, options)
         steps: list[tuple[str, str]] = [("keys", "down")] * (idx if idx is not None else len(options))
         if idx is None:
-            steps.append(("text", a))
+            steps.append(("text", ", ".join(to_answer(q, a)["selected"]) or a))
         steps.append(("keys", "enter"))
         plans.append(steps)
     return plans
-
-
-def _option_index(answer: str, options: list[str]) -> int | None:
-    a = answer.strip().lower()
-    for i, label in enumerate(options):
-        if a == label.strip().lower():
-            return i
-    if a.isdigit() and 1 <= int(a) <= len(options):
-        return int(a) - 1
-    return None
 
 
 # -- output ---------------------------------------------------------------------

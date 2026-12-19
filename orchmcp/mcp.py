@@ -69,7 +69,8 @@ TOOLS = [
         "name": "reply",
         "description": (
             "Send a message to a job's worker. If the job has a question, this answers it: give an option label or "
-            "number, or free text (for several questions use `answers`, one per question). If the job is done, this "
+            "number (several, comma-separated, if it is multi-select), or free text (for several questions use "
+            "`answers`, one per question). If the job is done, this "
             "starts a follow-up turn in the same worker session, which keeps the worker's context: use it for "
             "revisions instead of a new delegate. Then call wait."
         ),

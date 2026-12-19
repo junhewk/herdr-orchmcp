@@ -37,9 +37,9 @@ it is idle. The agent then collects the results without you doing anything.
   The brief becomes the worker's first prompt, so it's visible in the pane.
 - **Back to the main agent:** only the worker's final message, read exactly from the dsh session log, plus a line of metadata. Long messages are cut (default 4000 chars). `result` has the rest, the turn's steps, or the screen, if the main agent asks.
 
-## How the worker side works (no dsh plugin needed)
+## How the worker side works
 
-dsh-tui 0.21 already has everything required (verified live):
+dsh-tui 0.21 already has nearly everything required (verified live):
 
 | Need | Used |
 |---|---|
@@ -47,11 +47,11 @@ dsh-tui 0.21 already has everything required (verified live):
 | Pane → session | `herdr pane process-info` pids ∩ `~/.dsh-tui/inject/servers.json` |
 | Follow-ups | the session's inject socket (`prompt.append` + `prompt.submit`): the message appears in the TUI as if you'd typed it |
 | Done, final answer, files | `~/.dsh/sessions/…/<session>/session.v4.jsonl.zstd`, written per event: `turn/end`, the last assistant text, `edit`/`write`/`apply_patch` calls |
-| Questions | `ask_user_question` calls in the log, with their options; answered with keys in the dialog (arrows for an option, the custom row for free text) and read back from the log |
+| Questions | `ask_user_question` calls in the log, with their options; answered through the optional [dsh-orchmcp](https://github.com/junhewk/dsh-orchmcp) plugin, or with keys in the dialog (arrows for an option, the custom row for free text), and read back from the log |
 | Busy / blocked | dsh-tui's own herdr status reports |
 
-Typing into a pane is left only for answering the question dialog, because the inject socket
-can't reach it.
+The inject socket can't reach the question dialog. With the plugin, answers go over a socket of its
+own, the dialog stays open for you too, and the first answer wins. Without it, orchmcp types the answer.
 
 ## Install
 
@@ -62,6 +62,7 @@ ln -s "$PWD/bin/orchmcp" ~/.local/bin/orchmcp
 claude mcp add --scope user orchmcp -- ~/.local/bin/orchmcp mcp     # Claude Code
 codex mcp add orchmcp -- ~/.local/bin/orchmcp mcp                    # Codex
 herdr plugin link "$PWD"                                         # optional: job list pane
+git clone https://github.com/junhewk/dsh-orchmcp.git ../dsh-orchmcp   # optional: answer questions without typing
 ```
 
 Run your agent inside herdr, so that `HERDR_PANE_ID` is set and orchmcp can open panes next to it
@@ -74,7 +75,7 @@ back up).
 
 ## Limits
 
-- **Answering questions types into the dialog.** It's a narrow, verified key sequence, but it is still typing. The planned companion dsh plugin, `dsh-orchmcp`, would answer them through dsh's `user-questions/request` chain instead.
+- **Without dsh-orchmcp, answering a question types into its dialog.** It's a narrow, verified key sequence, but it is still typing, and several options of a multi-select question are recorded as free text.
 - **Slash commands can't be injected.** Every job gets a fresh pane and session instead of `/new`, and follow-ups continue that session.
 - **Waking the main agent submits a prompt to its pane.** If you're typing in that pane at that moment, the two can mix. Set `[wake] enabled = false` to rely on `wait` only.
 - **The conversation digest reads Claude Code transcripts only.** Codex parents get no digest yet.
@@ -86,6 +87,7 @@ back up).
 orchmcp/mcp.py       MCP server: tools, descriptions, compact output
 orchmcp/jobs.py      job lifecycle, panes, briefs, wait, wake, state
 orchmcp/dsh.py       dsh-tui adapter: inject socket, session log, question keys
+orchmcp/plugin.py    dsh-orchmcp client: load the plugin into workers, answer over its socket
 orchmcp/context.py   conversation digest, git diff, worktrees
 orchmcp/herdr.py     herdr CLI wrapper
 orchmcp/cli.py       orchmcp mcp | status | watch
@@ -96,3 +98,7 @@ herdr-plugin.toml    herdr plugin: the job-list pane
 The earlier Orca-style coordinator CLI (v0.1, then named orchd) is the first commit in the git history.
 
 Tests: `python3 -m unittest tests.test_jobs`
+
+## License
+
+MIT

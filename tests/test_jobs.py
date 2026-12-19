@@ -3,17 +3,19 @@
 import io
 import json
 import os
+import socket
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from orchmcp import context, dsh, mcp  # noqa: E402
+from orchmcp import context, dsh, mcp, plugin  # noqa: E402
 from orchmcp.config import load_config  # noqa: E402
 from orchmcp.herdr import HerdrError  # noqa: E402
-from orchmcp.jobs import JobError, Manager, Parent  # noqa: E402
+from orchmcp.jobs import DshAdapter, JobError, Manager, Parent  # noqa: E402
 
 
 class FakeHerdr:
@@ -47,6 +49,7 @@ class FakeHerdr:
         self.tabs += 1
         tab = f"w1:t{self.tabs}"
         self.calls.append(("tab", label))
+        self.env = env or {}
         return tab, self._pane(tab)
 
     def split(self, p, direction, cwd, env=None):
@@ -88,6 +91,7 @@ class FakeAdapter:
         self.log = {}  # session id -> events
         self.injected = []
         self.answered = []
+        self.refuse = None
 
     def launch_command(self, command, brief, inline):
         from orchmcp.jobs import DshAdapter
@@ -110,7 +114,9 @@ class FakeAdapter:
     def inject(self, sock, text):
         self.injected.append((sock, text))
 
-    def answer(self, pane, questions, answers):
+    def answer(self, pane, questions, answers, sock=None):
+        if self.refuse:
+            raise self.refuse
         self.answered.append((pane, answers))
         sid = self.sessions[pane]
         call = [e for e in self.log[sid] if e["type"] == "tool/call" and e["data"]["name"] == "ask_user_question"][-1]
@@ -167,6 +173,7 @@ class Base(unittest.TestCase):
         self.clock = Clock()
         self.cfg = load_config(self.dir / "none.toml")
         self.cfg["context"]["share_conversation"] = False
+        self.cfg["worker"]["plugin"] = ""  # not whatever is checked out next to this repo
         self.parent = Parent(pane="w1:p1", workspace="w1", session_id="sess-1", cwd=str(self.cwd), agent="Claude Code")
         self.m = self.make()
 
@@ -415,6 +422,120 @@ class JobFlow(Base):
         self.assertEqual(m2.delegate("next")["id"], "w2")
 
 
+class Plugin(Base):
+    """The worker side of dsh-orchmcp is faked; its own tests cover the plugin."""
+
+    def setUp(self):
+        super().setUp()
+        self.entry = self.dir / "dsh orchmcp" / "index.js"
+        self.entry.parent.mkdir()
+        self.entry.write_text("")
+        self.cfg["worker"]["plugin"] = str(self.entry.parent)
+
+    def serve(self, path, reply):
+        got = []
+        srv = socket.socket(socket.AF_UNIX)
+        srv.bind(str(path))
+        srv.listen()
+
+        def run():
+            c, _ = srv.accept()
+            with c, c.makefile("r") as f:
+                got.append(json.loads(f.readline()))
+                c.sendall(reply.encode())
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        self.addCleanup(srv.close)
+        self.addCleanup(t.join, 2)
+        return got
+
+    def ask(self, question=QUESTION):
+        jid, pane = self.run_job()
+        sid = self.a.boot(pane)
+        self.m.tick()
+        self.a.log[sid] += turn(1, question=question, ended=False)
+        self.m.tick()
+        self.assertEqual(self.m.jobs[jid]["status"], "question")
+        return jid, pane, sid
+
+    def test_worker_starts_with_the_plugin_and_its_own_socket(self):
+        jid, _ = self.run_job()
+        overlay = self.dir / "state" / "dsh-orchmcp.yml"
+        run = [c for c in self.h.calls if c[0] == "run"][0][2]
+        self.assertTrue(run.startswith(f'dsh-tui --patch {overlay} -- "$(cat '), run)
+        self.assertIn(json.dumps(str(self.entry.resolve())), overlay.read_text())
+        sock = Path(self.h.env["ORCHMCP_SOCKET"])
+        self.assertEqual(str(sock), self.m.jobs[jid]["answer_socket"])
+        self.assertEqual(sock.parent.stat().st_mode & 0o777, 0o700)
+        sock.write_text("")  # what a killed worker leaves behind
+        self.m.close([jid])
+        self.assertFalse(sock.exists())
+
+    def test_no_plugin_means_the_plain_command(self):
+        for setting, command in (("", ["dsh-tui"]), ("/nowhere", ["dsh-tui"]), (str(self.entry), ["my-wrapper"])):
+            self.cfg["worker"].update(plugin=setting, command=command)
+            jid, _ = self.run_job()
+            run = [c for c in self.h.calls if c[0] == "run"][-1][2]
+            self.assertTrue(run.startswith(f"{command[0]} -- "), run)
+            self.assertIsNone(self.m.jobs[jid]["answer_socket"])
+            self.m.close([jid])
+
+    def test_overlay_goes_before_other_options(self):
+        o = Path("/o.yml")
+        self.assertEqual(plugin.with_overlay(["env", "A=1", "/bin/dsh-tui", "--backend", "dsh"], o),
+                         ["env", "A=1", "/bin/dsh-tui", "--patch", "/o.yml", "--backend", "dsh"])
+
+    def test_to_answer(self):
+        q = {"options": [{"label": "Python"}, {"label": "Rust"}, {"label": "C, or C++"}]}
+        multi = {**q, "multi_select": True}
+        for question, text, want in (
+            (q, "rust", {"selected": ["Rust"]}), (q, "3", {"selected": ["C, or C++"]}),
+            (q, "Python, Rust", {"selected": [], "custom": "Python, Rust"}), ({}, "1", {"selected": [], "custom": "1"}),
+            (multi, "python, 2, Rust", {"selected": ["Python", "Rust"]}), (multi, "c, or c++", {"selected": ["C, or C++"]}),
+            (multi, "Python, maybe Go", {"selected": [], "custom": "Python, maybe Go"}),
+        ):
+            self.assertEqual(plugin.to_answer(question, text), want)
+
+    def test_answer_goes_over_the_socket_without_typing(self):
+        path = self.dir / "w.sock"
+        got = self.serve(path, '{"v": 1, "ok": true}\n')
+        DshAdapter(self.h).answer("w1:p2", QUESTION, ["no"], str(path))
+        self.assertEqual(got, [{"v": 1, "op": "answer", "questions": [{"id": "q", "question": "Use an f-string?"}],
+                                "answers": [{"selected": ["No"]}]}])
+        self.assertFalse([c for c in self.h.calls if c[0] in ("keys", "text")])
+
+    def test_types_only_when_the_plugin_cannot_answer(self):
+        a = DshAdapter(self.h)
+        typed = lambda: [c for c in self.h.calls if c[0] in ("keys", "text")]  # noqa: E731
+        for i, reply in enumerate(('{"ok": false, "code": "not-open", "error": "gone"}\n', "")):  # refused; hung up
+            self.serve(self.dir / f"r{i}.sock", reply)
+            with self.assertRaises(plugin.Refused):
+                a.answer("w1:p2", QUESTION, ["No"], str(self.dir / f"r{i}.sock"))
+            self.assertEqual(typed(), [])
+        self.serve(self.dir / "old.sock", '{"ok": false, "code": "version", "error": "speaks 2"}\n')
+        for sock in (self.dir / "old.sock", self.dir / "missing.sock"):
+            self.h.calls.clear()
+            a.answer("w1:p2", QUESTION, ["No"], str(sock))
+            self.assertEqual(typed(), [("keys", "w1:p2", "down"), ("keys", "w1:p2", "enter")])
+
+    def test_question_already_answered_in_the_pane(self):
+        jid, _, sid = self.ask()
+        self.a.refuse = plugin.Refused("that question is not waiting for an answer")
+        self.a.log[sid].append(result("q1", {"answers": [{"selected": ["Yes"]}]}))
+        v = self.m.reply(jid, "No")
+        self.assertEqual(v["recorded_answer"], {"answers": [{"selected": ["Yes"]}]})
+        self.assertIn("already answered", v["error"])
+        self.assertEqual(self.m.jobs[jid]["status"], "working")
+        self.assertIsNone(self.m.jobs[jid]["error"])
+
+    def test_refused_answer_keeps_the_question(self):
+        jid, _, _ = self.ask()
+        self.a.refuse = plugin.Refused("no reply")
+        with self.assertRaisesRegex(JobError, "did not take the answer"):
+            self.m.reply(jid, "No")
+        self.assertEqual(self.m.jobs[jid]["status"], "question")
+
+
 class Wake(Base):
     def finish(self):
         jid, pane = self.run_job()
@@ -488,6 +609,8 @@ class DshLog(unittest.TestCase):
                          [[("keys", "down"), ("keys", "down"), ("text", "only on Fridays"), ("keys", "enter")]])
         multi = dict(q, multi_select=True)
         self.assertEqual(dsh.answer_keys([multi], ["Yes"])[0][-2:], [("text", "Yes"), ("keys", "enter")])
+        self.assertEqual(dsh.answer_keys([multi], ["yes, 2"])[0][-2:], [("text", "Yes, No"), ("keys", "enter")])
+        self.assertEqual(dsh.answer_keys([multi], ["1, or ask"])[0][-2:], [("text", "1, or ask"), ("keys", "enter")])
 
     def test_inject_wire_format(self):
         import socket

@@ -1,4 +1,4 @@
-# orchmcp v0.2 — one-page spec
+# orchmcp v0.3 — one-page spec
 
 ## Goal
 
@@ -22,6 +22,7 @@ results, no screen reading, and no CLI output to parse.
 | The inject socket ignores the home screen and runs no slash commands | Each job starts with `dsh-tui -- "<brief>"`; there is no `/new` |
 | The session log `session.v4.jsonl.zstd` is written per event and readable live | Completion = `turn/end`; final answer = the last assistant text of the turn; files = edit/write/apply_patch calls |
 | Questions are `ask_user_question` tool calls with structured options; herdr shows `blocked` | Questions reach the main agent with their options. Answers are keys in the dialog: arrows for an option, the custom row for free text. Typed text on an option row is recorded as that option plus the text, so it isn't used |
+| dsh asks listeners of `user-questions/request` in turn, all with the same request object | The dsh-orchmcp plugin adds an abort signal, lets the dialog open, and races it against its socket. When orchmcp wins, the dialog closes and the answer is recorded natively |
 | dsh-tui's "never ask for approval" policy line makes small models think questions are banned | The brief states that questions are still allowed |
 | herdr `agent prompt` works on Claude/Codex panes; Claude Code exports `CLAUDE_CODE_SESSION_ID` and `HERDR_PANE_ID` to MCP servers | Wake by prompt; the conversation digest comes from `~/.claude/projects/*/<session>.jsonl` |
 
@@ -31,11 +32,21 @@ One Manager per MCP server process (= one requester session). Its state is saved
 `~/.local/state/orchmcp/sessions/<session>.json`, and a restarted server reloads it.
 
 Job: `id` (w1…), `task`, `context`, `files`, `after`, `cwd`, `branch?`, `status`, `pane`, `tab`,
-`session`, `socket`, `target` (the turn being awaited), `result` {turn, final, reason, model, files,
+`session`, `socket`, `answer_socket?`, `target` (the turn being awaited), `result` {turn, final, reason, model, files,
 tool_calls, seconds}, `question` {call, questions}, `delivered`, `error`, `brief`.
 
 Status: `queued → starting → working ⇄ question → done → (reply) working … → closed`. A job can
 also end `failed` (start timeout, pane closed, worker exited, dependency failed) or `cancelled`.
+
+## Answering questions
+
+With a dsh-orchmcp checkout (`worker.plugin`), a worker starts as `dsh-tui --patch
+~/.local/state/orchmcp/dsh-orchmcp.yml -- …` with `ORCHMCP_SOCKET` set to a path of its own. `reply`
+sends the answer there. The protocol is in the plugin's README.
+
+- **Plugin unreachable, or it can't help** (no socket, other protocol version, `unsupported`): type the answer into the dialog.
+- **Plugin refuses, or doesn't reply:** never type, because the dialog may be gone and the keys would land elsewhere. If the log shows an answer, report that one; otherwise `reply` fails and the question stays.
+- The socket file is deleted when the pane closes: that kills dsh before the plugin can do it.
 
 ## Monitor (every 1.5 s, while any job is open)
 
@@ -52,4 +63,5 @@ also end `failed` (start timeout, pane closed, worker exited, dependency failed)
 
 - From a real Claude Code session in herdr: `delegate` → the agent ends its turn → the worker finishes → orchmcp wakes it → `wait` → a correct one-line summary.
 - Scripted MCP client: parallel jobs, `after` handoff of a report into the next brief, a follow-up turn in the same session, `result part=turn`, and two questions in one dialog (an option and free text) recorded correctly.
-- 30 unit tests: `python3 -m unittest tests.test_jobs`.
+- v0.3: the same with the plugin: a multi-select answer recorded as options, and a late `reply` after a hand answer reported as such.
+- 38 unit tests: `python3 -m unittest tests.test_jobs`.

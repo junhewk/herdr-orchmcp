@@ -16,7 +16,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import context, dsh
+from . import context, dsh, plugin
 from .config import STATE_DIR, load_config
 from .herdr import Herdr, HerdrError
 
@@ -91,7 +91,12 @@ class DshAdapter:
     def inject(self, socket_path: str, text: str) -> None:
         dsh.inject(socket_path, text)
 
-    def answer(self, pane: str, questions: list[dict], answers: list[str]) -> None:
+    def answer(self, pane: str, questions: list[dict], answers: list[str], sock: str | None = None) -> None:
+        if sock:
+            try:
+                return plugin.answer(sock, questions, answers)
+            except plugin.Unavailable as e:
+                _log(f"answering {pane} with keys, not the plugin: {e}")
         for i, plan in enumerate(dsh.answer_keys(questions, answers)):
             if i:
                 time.sleep(0.8)
@@ -153,7 +158,7 @@ class Manager:
                 "files": list(files or []), "after": after, "cwd": cwd, "branch": None,
                 "diff": diff or None,
                 "share_conversation": self.cfg["context"]["share_conversation"] if share_conversation is None else bool(share_conversation),
-                "status": "queued", "pane": None, "tab": None, "session": None, "socket": None,
+                "status": "queued", "pane": None, "tab": None, "session": None, "socket": None, "answer_socket": None,
                 "target": 1, "result": None, "question": None, "delivered": False, "error": None,
                 "cancel_requested": False, "created": self.clock(), "started": None, "finished": None,
                 "brief": None, "missing_since": None,
@@ -208,12 +213,21 @@ class Manager:
                 if len(ans) != len(questions):
                     raise JobError(f"{jid} asked {len(questions)} question(s); got {len(ans)} answer(s)")
                 call = job["question"]["call"]
-                self.adapter.answer(job["pane"], questions, ans)
-                recorded = dsh.wait_for(lambda: dsh.question_answer(self.adapter.events(job["session"]), call), 6, 0.4)
+                refused = None
+                try:
+                    self.adapter.answer(job["pane"], questions, ans, job.get("answer_socket"))
+                except plugin.Refused as e:
+                    refused = e
+                recorded = dsh.wait_for(lambda: dsh.question_answer(self.adapter.events(job["session"]), call),
+                                        1 if refused else 6, 0.4)
+                if refused and not recorded:
+                    raise JobError(f"{jid} did not take the answer: {refused}. Call wait to see where it is now")
                 job.update(status="working", question=None, delivered=False)
                 self._save()
                 out = self.view(job)
                 out["recorded_answer"] = recorded or "(not seen in the session log yet)"
+                if refused:
+                    out["error"] = "already answered in the worker's pane; your answer was not used"
                 return out
             if st in ("done", "cancelled"):
                 if not job["socket"]:
@@ -340,9 +354,22 @@ class Manager:
     def _start(self, job: dict) -> None:
         brief = self._write_brief(job)
         inline = brief.stat().st_size <= INLINE_BRIEF_MAX
-        tab, pane = self._place(job["cwd"], {"ORCHMCP_JOB": job["id"]})
+        command, env = self._with_plugin(job, list(self.cfg["worker"]["command"]))
+        tab, pane = self._place(job["cwd"], {"ORCHMCP_JOB": job["id"], **env})
         job.update(tab=tab, pane=pane, status="starting", started=self.clock(), brief=str(brief))
-        self.h.run(pane, self.adapter.launch_command(list(self.cfg["worker"]["command"]), brief, inline))
+        self.h.run(pane, self.adapter.launch_command(command, brief, inline))
+
+    def _with_plugin(self, job: dict, command: list[str]) -> tuple[list[str], dict]:
+        """Load dsh-orchmcp into this worker, if there is one, and give it a socket to answer on."""
+        entry = plugin.find(self.cfg["worker"]["plugin"])
+        overlay = self.state_dir / "dsh-orchmcp.yml"
+        patched = plugin.with_overlay(command, overlay) if entry else None
+        if not patched:
+            return command, {}
+        plugin.write_overlay(overlay, entry)
+        sock = plugin.new_socket(self.state_dir / "sockets" / f"{self.tag}-{job['id']}.sock")
+        job["answer_socket"] = str(sock)
+        return patched, {plugin.SOCKET_ENV: str(sock)}
 
     def _refresh(self, job: dict, agents: dict) -> bool:
         st = job["status"]
@@ -489,6 +516,8 @@ class Manager:
                 self.h.close(job["pane"])
             except HerdrError:
                 pass
+        if job.get("answer_socket"):  # closing the pane kills dsh before it can clean up
+            Path(job["answer_socket"]).unlink(missing_ok=True)
 
     def _place(self, cwd: str, env: dict) -> tuple[str, str]:
         """Up to per_tab workers per `orchmcp` tab in a 2x2 grid, then another tab."""
