@@ -10,6 +10,7 @@ from pathlib import Path
 
 CLAUDE_PROJECTS = Path.home() / ".claude" / "projects"
 CODEX_SESSIONS = Path.home() / ".codex" / "sessions"
+AGY_BRAIN = Path.home() / ".gemini" / "antigravity-cli" / "brain"
 
 # Harness-injected user turns that are not the user's words.
 _NOISE = re.compile(r"^\s*<(system-reminder|command-|local-command|task-notification|user-prompt-submit-hook|bash-)", re.I)
@@ -17,21 +18,26 @@ _NOISE = re.compile(r"^\s*<(system-reminder|command-|local-command|task-notifica
 _SESSION_OK = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
-def _claude_messages(path: Path) -> list[tuple[str, str]]:
-    """(role, text) pairs from a Claude Code transcript, in file order. Tool use, tool results,
-    thinking and sidechain/meta turns are left out."""
-    msgs: list[tuple[str, str]] = []
+def _rows(path: Path):
+    """JSON objects from a .jsonl transcript, in order, skipping broken lines and non-objects."""
     try:
         lines = path.read_text(errors="replace").splitlines()
     except OSError:
-        return msgs
+        return
     for line in lines:
         try:
             e = json.loads(line)
         except ValueError:
             continue
-        if not isinstance(e, dict):
-            continue
+        if isinstance(e, dict):
+            yield e
+
+
+def _claude_messages(path: Path) -> list[tuple[str, str]]:
+    """(role, text) pairs from a Claude Code transcript, in file order. Tool use, tool results,
+    thinking and sidechain/meta turns are left out."""
+    msgs: list[tuple[str, str]] = []
+    for e in _rows(path):
         if e.get("isSidechain") or e.get("isMeta") or e.get("type") not in ("user", "assistant"):
             continue
         content = (e.get("message") or {}).get("content")
@@ -48,16 +54,8 @@ def _codex_messages(path: Path, session_id: str) -> list[tuple[str, str]]:
     this thread's UserMessage and AgentMessage items count; `response_item` lines repeat the same
     messages and add system instructions, so they are ignored."""
     msgs: list[tuple[str, str]] = []
-    try:
-        lines = path.read_text(errors="replace").splitlines()
-    except OSError:
-        return msgs
-    for line in lines:
-        try:
-            e = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(e, dict) or e.get("type") != "event_msg":
+    for e in _rows(path):
+        if e.get("type") != "event_msg":
             continue
         payload = e.get("payload")
         if not isinstance(payload, dict) or payload.get("type") != "item_completed":
@@ -78,8 +76,27 @@ def _codex_messages(path: Path, session_id: str) -> list[tuple[str, str]]:
     return msgs
 
 
+def agy_request(text: str) -> str:
+    """What was typed, from a USER_INPUT row of an agy transcript: agy adds the time and changed settings after it."""
+    m = re.match(r"\s*<USER_REQUEST>\n?(.*)\n?</USER_REQUEST>", text or "", re.S)  # greedy: the request may name the tag itself
+    return (m.group(1) if m else text or "").strip()
+
+
+def _agy_messages(path: Path) -> list[tuple[str, str]]:
+    """(role, text) pairs from an agy transcript, in file order. Only explicit user input and planner
+    responses count; tool results, thinking and system/error rows are left out."""
+    msgs: list[tuple[str, str]] = []
+    for e in _rows(path):
+        if e.get("type") == "USER_INPUT" and e.get("source") == "USER_EXPLICIT":
+            if isinstance(e.get("content"), str):
+                msgs.append(("User", agy_request(e["content"])))
+        elif e.get("type") == "PLANNER_RESPONSE" and isinstance(e.get("content"), str) and e["content"]:
+            msgs.append(("Assistant", e["content"]))
+    return msgs
+
+
 def conversation_digest(session_id: str | None, limit: int, per_message: int = 1500) -> str:
-    """Recent user and assistant text from a Claude Code or Codex transcript, newest last, about `limit` chars.
+    """Recent user and assistant text from a Claude Code, Codex or agy transcript, newest last, about `limit` chars.
 
     Tool calls, tool output and thinking are left out: the worker gets what was said and decided,
     not what was read.
@@ -91,9 +108,11 @@ def conversation_digest(session_id: str | None, limit: int, per_message: int = 1
     path = next(CLAUDE_PROJECTS.glob(f"*/{session_id}.jsonl"), None)
     if path:
         pairs = _claude_messages(path)
+    elif (path := next(CODEX_SESSIONS.glob(f"*/*/*/rollout-*-{session_id}.jsonl"), None)):
+        pairs = _codex_messages(path, session_id)
     else:
-        path = next(CODEX_SESSIONS.glob(f"*/*/*/rollout-*-{session_id}.jsonl"), None)
-        pairs = _codex_messages(path, session_id) if path else []
+        agy = AGY_BRAIN / session_id / ".system_generated" / "logs" / "transcript_full.jsonl"
+        pairs = _agy_messages(agy) if agy.is_file() else []
     msgs: list[str] = []
     for role, text in pairs:
         text = text.strip()

@@ -17,7 +17,7 @@ PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 
 INSTRUCTIONS = """\
 orchmcp runs other coding agents in visible herdr panes next to you, as workers, planners or reviewers:
-Claude Code, Codex, pi, OpenCode, Hermes, dsh-tui and others, whichever the user has.
+agy, Claude Code, Codex, pi, OpenCode, Hermes, dsh-tui and others, whichever the user has.
 They read files, run commands and edit code themselves, and you get back only their final report, so
 they save your context; all but local models use the user's own plan or API key for that agent. Use
 them for self-contained tasks that can run while you do something else, or in parallel with each
@@ -269,6 +269,8 @@ class Server:
     def __init__(self, manager: Manager, inp=None, out=None, inside_worker: bool = False):
         self.m = manager
         self.inside_worker = inside_worker  # a worker must not start workers of its own
+        self.is_agy = False  # set in initialize; agy caches this server's files in one shared folder, so an
+        # agy worker must list the same tools/instructions as a main agent or it overwrites theirs (calls stay refused)
         self.inp = inp or sys.stdin
         self.out = out or sys.stdout
         self.out_lock = threading.Lock()
@@ -293,18 +295,22 @@ class Server:
         if method == "initialize":
             want = params.get("protocolVersion")
             info = params.get("clientInfo")
-            if isinstance(info, dict) and "codex" in str(info.get("name") or "").lower():
+            name = str(info.get("name") or "").lower() if isinstance(info, dict) else ""
+            if "codex" in name:
                 self.m.parent.agent = "Codex"
+            elif name == "antigravity-client":
+                self.m.parent.agent = "agy"
+                self.is_agy = True
             self.reply(mid, {
                 "protocolVersion": want if want in PROTOCOLS else PROTOCOLS[0],
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": "orchmcp", "version": __version__},
-                "instructions": "Not available inside an orchmcp worker." if self.inside_worker else INSTRUCTIONS,
+                "instructions": "Not available inside an orchmcp worker." if self.inside_worker and not self.is_agy else INSTRUCTIONS,
             })
         elif method == "tools/list":
-            self.reply(mid, {"tools": [] if self.inside_worker else tools(self.m)})
+            self.reply(mid, {"tools": [] if self.inside_worker and not self.is_agy else tools(self.m)})
         elif method == "tools/call" and self.inside_worker:
-            self.reply(mid, {"content": [{"type": "text", "text": "orchmcp is off inside its own workers"}], "isError": True})
+            self.reply(mid, {"content": [{"type": "text", "text": "orchmcp is off inside its own workers; do the work yourself"}], "isError": True})
         elif method == "tools/call":
             threading.Thread(target=self._call, args=(mid, params), daemon=True).start()
         elif method == "ping":
@@ -314,21 +320,30 @@ class Server:
 
     def _call(self, mid, params: dict) -> None:
         name = params.get("name", "")
-        if self.m.parent.agent == "Codex":
-            meta = params.get("_meta")
-            if isinstance(meta, dict):
-                tid = meta.get("threadId")
-                if isinstance(tid, str) and tid:
-                    self.m.parent.session_id = tid  # state path and brief dir stay as constructed
+        # No session id in the environment for agy: it carries one in _meta, Codex in threadId.
+        keys = {"Codex": ("threadId",),
+                "agy": ("antigravity.google/root_conversation_id", "antigravity.google/conversation_id")}.get(self.m.parent.agent)
+        sid = None
+        if keys and isinstance(params.get("_meta"), dict):
+            for key in keys:
+                found = params["_meta"].get(key)
+                if isinstance(found, str) and found:
+                    self.m.parent.session_id = found  # state path and brief dir stay as constructed
+                    sid = found
+                    break
+        self.m.caller.session = sid  # this thread's call only; parent.session_id is shared
         try:
-            text = call_tool(self.m, name, params.get("arguments") or {})
-            self.reply(mid, {"content": [{"type": "text", "text": text}], "isError": False})
-        except (JobError, KeyError, TypeError, ValueError, RuntimeError, OSError) as e:
-            msg = f"missing argument {e}" if isinstance(e, KeyError) else str(e)
-            self.reply(mid, {"content": [{"type": "text", "text": msg}], "isError": True})
-        except Exception as e:
-            _log(f"{name}: {traceback.format_exc()}")
-            self.reply(mid, {"content": [{"type": "text", "text": f"orchmcp error: {type(e).__name__}: {e}"}], "isError": True})
+            try:
+                text = call_tool(self.m, name, params.get("arguments") or {})
+                self.reply(mid, {"content": [{"type": "text", "text": text}], "isError": False})
+            except (JobError, KeyError, TypeError, ValueError, RuntimeError, OSError) as e:
+                msg = f"missing argument {e}" if isinstance(e, KeyError) else str(e)
+                self.reply(mid, {"content": [{"type": "text", "text": msg}], "isError": True})
+            except Exception as e:
+                _log(f"{name}: {traceback.format_exc()}")
+                self.reply(mid, {"content": [{"type": "text", "text": f"orchmcp error: {type(e).__name__}: {e}"}], "isError": True})
+        finally:
+            self.m.caller.session = None
 
     def serve(self) -> None:
         stop = threading.Event()

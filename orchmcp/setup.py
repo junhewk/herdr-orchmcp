@@ -11,6 +11,7 @@ import json
 import os
 import shutil
 import subprocess
+import decimal
 from pathlib import Path
 
 from . import workers
@@ -26,7 +27,7 @@ LAUNCHER = Path(__file__).resolve().parents[1] / "bin" / "orchmcp"
 # machines, and that `wait` may take 30 minutes.
 CODEX_VARS = ["HERDR_PANE_ID", "HERDR_WORKSPACE_ID", "HERDR_SOCKET_PATH", "SSH_AUTH_SOCK"]
 OLD_CODEX_VARS = CODEX_VARS[:3]  # what we wrote before other machines came in
-CODEX_TIMEOUT_S = 1860
+CALL_TIMEOUT_S = 1860  # `wait` may take 30 minutes; agy and Codex both stop calls at their own limit
 
 
 def main() -> int:
@@ -38,6 +39,7 @@ def main() -> int:
         return 1
     say(register_claude(link))
     say(register_codex(link))
+    say(register_agy(link))
     if not shutil.which("herdr"):
         say("herdr is not on your PATH; workers get their panes from it")
     cfg = load_config()
@@ -50,7 +52,7 @@ def main() -> int:
         say(f"other machines it can use: {', '.join(others)}; check them with: {link} machines")
     if str(link.parent) not in os.environ.get("PATH", "").split(os.pathsep):
         say(f"{link.parent} is not on your PATH; that is fine for the agents, but type {link} to run orchmcp yourself")
-    say("done. Start Claude Code or Codex in a herdr pane to use it")
+    say("done. Start agy, Claude Code or Codex in a herdr pane to use it")
     return 0
 
 
@@ -102,33 +104,115 @@ def register_codex(link: Path) -> str:
             missing = [v for v in CODEX_VARS if v not in (server.get("env_vars") or [])]
             line = "env_vars = " + json.dumps(OLD_CODEX_VARS) + "\n"
             if missing == ["SSH_AUTH_SOCK"] and text.count(line) == 1:
-                _write(path, text.replace(line, "env_vars = " + json.dumps(CODEX_VARS) + "\n"))
+                _write(path, text.replace(line, "env_vars = " + json.dumps(CODEX_VARS) + "\n"), old=text)
                 return f"Codex: registered already; added SSH_AUTH_SOCK to its env_vars in {path}"
             if missing:
                 return f"Codex: already registered, but its env_vars in {path} lack {', '.join(missing)}"
             return "Codex: already registered"
         new = text.rstrip("\n") + ("\n\n" if text.strip() else "") + codex_section(link)
-        _write(path, new)
+        _write(path, new, old=text)
     except (OSError, ValueError, AttributeError) as e:
         return f"Codex: could not edit {path}: {e}. Add this to it:\n{codex_section(link)}"
     return f"Codex: registered in {path}"
 
 
-def _write(path: Path, text: str) -> None:
-    tomllib.loads(text)
+def register_agy(link: Path) -> str:
+    if not shutil.which("agy"):
+        return "agy not found, skipped; run `orchmcp setup` again once it is installed"
+    # Written by hand, not `agy mcp add`: that has no time-limit option, and agy stops every MCP call
+    # after 180 s, while orchmcp's `wait` may take 30 minutes. So timeoutSeconds goes in here.
+    path = Path.home() / ".gemini" / "config" / "mcp_config.json"
+    try:
+        path = path.resolve()  # through a symlinked dotfile
+        text = path.read_text() if path.exists() else ""
+        data = _load_agy(text) if text.strip() else {}  # a fresh install leaves an empty file
+        if not isinstance(data, dict):
+            raise ValueError("top level is not an object")
+        if "mcpServers" not in data:
+            data["mcpServers"] = {}
+        servers = data["mcpServers"]
+        if not isinstance(servers, dict):
+            raise ValueError('"mcpServers" is not an object')
+        if "orchmcp" in servers:
+            entry = servers["orchmcp"]
+            if not isinstance(entry, dict):
+                raise ValueError('"mcpServers.orchmcp" is not an object')
+            if entry.get("command") != str(link) or entry.get("args") != ["mcp"]:
+                return f"agy: has another orchmcp server, left as it is (see {path})"
+            timeout = entry.get("timeoutSeconds")
+            if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or timeout == 0:
+                entry["timeoutSeconds"] = CALL_TIMEOUT_S
+                _write(path, _dump_agy(data), _load_agy, old=text)
+                return f"agy: registered already; added timeoutSeconds {CALL_TIMEOUT_S} to its entry in {path}"
+            if timeout < 0 or timeout >= CALL_TIMEOUT_S:
+                return "agy: already registered"
+            return (f"agy: already registered in {path}, but timeoutSeconds is {timeout}: calls stop after {timeout} s "
+                    f"while `wait` may take 1800 s; raise it in {path}")
+        servers["orchmcp"] = agy_entry(link)
+        _write(path, _dump_agy(data), _load_agy, old=text)
+    except (OSError, ValueError, AttributeError, RuntimeError) as e:
+        snippet = _dump_agy({"mcpServers": {"orchmcp": agy_entry(link)}})
+        return f"agy: could not edit {path}: {e}. Add this to it:\n{snippet}"
+    return f"agy: registered in {path}"
+
+
+def _load_agy(text: str):
+    return json.loads(text, object_pairs_hook=_unique_object, parse_float=_finite_float, parse_constant=_reject_constant)
+
+
+def _dump_agy(data) -> str:
+    return json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+
+
+def _unique_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate key {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _finite_float(text: str) -> float:
+    try:
+        value = float(text)
+        if decimal.Decimal(repr(value)) != decimal.Decimal(text):  # 1e-400, 9007199254740993.0, infinity: a rewrite would change them
+            raise ValueError(f"number would not survive a rewrite: {text!r}")
+    except decimal.DecimalException:
+        raise ValueError(f"number would not survive a rewrite: {text!r}") from None
+    return value
+
+
+def _reject_constant(name: str):
+    raise ValueError(f"non-finite number {name}")
+
+
+def agy_entry(link: Path) -> dict:
+    return {"command": str(link), "args": ["mcp"], "timeoutSeconds": CALL_TIMEOUT_S}
+
+
+def _write(path: Path, text: str, check=tomllib.loads, old: str | None = None) -> None:
+    check(text)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.orchmcp-{os.getpid()}")
     tmp.touch(mode=0o600)
     tmp.write_text(text)
     if path.exists():
         shutil.copymode(path, tmp)
+    if old is not None:
+        try:
+            if (path.read_text() if path.exists() else "") != old:
+                raise ValueError("it was changed at the same moment; run `orchmcp setup` again")
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
     os.replace(tmp, path)
 
 
 def codex_section(link: Path) -> str:
     q = json.dumps
     return (f"[mcp_servers.orchmcp]\ncommand = {q(str(link))}\nargs = [\"mcp\"]\n"
-            f"env_vars = {q(CODEX_VARS)}\ntool_timeout_sec = {CODEX_TIMEOUT_S}\n")
+            f"env_vars = {q(CODEX_VARS)}\ntool_timeout_sec = {CALL_TIMEOUT_S}\n")
 
 
 def _run(*args: str) -> subprocess.CompletedProcess:

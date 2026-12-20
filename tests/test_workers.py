@@ -2,8 +2,11 @@
 
 import io
 import json
+import shlex
 import sqlite3
 import sys
+import os
+import textwrap
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -23,13 +26,317 @@ def lines(path: Path, rows: list, mode="a"):
         f.writelines(json.dumps(r) + "\n" for r in rows)
 
 
+# The agy screens of probe runs, with the names in them replaced by made-up ones of the same width: idle,
+# a draft in the input, busy, and the command prompt on narrow panes. The tests never read the samples folder.
+AGY_IDLE_NARROW = (  # the idle screen of a 21-column pane: the input box closed, "? for shortcuts" below
+    "\n".join((
+        'agy --settings \'{"tru',
+        'stedWorkspaces":["/tm',
+        'p/acme-100000/s/14349',
+        '3665252/scratchpad/li',
+        'veD"]}\' --mode accept',
+        '-edits',
+        'u1@testbox.local:/tmp',
+        '/acme-100000/s/143493',
+        '665252/scratchpad/liv',
+        "eD$ agy --settings '{",
+        '"trustedWorkspaces":[',
+        '"/tmp/acme-100000/s/1',
+        '43493665252/scratchpa',
+        'd/liveD"]}\' --mode ac',
+        'cept-edits',
+        '',
+        '      ▄▀▀▄',
+        '     ▀▀▀▀▀▀',
+        '    ▀▀▀▀▀▀▀▀',
+        '   ▄▀▀    ▀▀▄',
+        '  ▄▀▀      ▀▀▄',
+        '',
+        '  Antigravity CLI 1.6',
+        '  user.name1@sample.i',
+        '  /tmp/acme-100000/s/',
+        '',
+        '─────────────────────',
+        '> Accept-edits mo...',
+        '─────────────────────',
+        '? for shortcuts',
+    )))
+
+AGY_IDLE_HALF = (  # the idle screen of a wide pane
+    "\n".join((
+        'agy --settings \'{"trustedWorkspaces":["/tmp/acme-100000/s/123456789012/scratchpad/liveD"]}\' --m',
+        'ode auto',
+        'u1@testbox.local:/tmp/acme-100000/s/123456789012/scratchpad/liveD$ agy --settings \'{"trustedWor',
+        'kspaces":["/tmp/acme-100000/s/123456789012/scratchpad/liveD"]}\' --mode auto',
+        '',
+        '      ▄▀▀▄        Antigravity CLI 1.6.1',
+        '     ▀▀▀▀▀▀       user.name1@sample.io',
+        '    ▀▀▀▀▀▀▀▀      /tmp/acme-100000/s/123456789012/scratchpad/liveD',
+        '   ▄▀▀    ▀▀▄',
+        '  ▄▀▀      ▀▀▄',
+        '',
+        '───────────────────────────────────────────────────────────────────────────────────────────────',
+        '>',
+        '───────────────────────────────────────────────────────────────────────────────────────────────',
+        '? for shortcuts',
+    )))
+
+AGY_DRAFT_NARROW = (  # a draft the user has not sent, wrapped in the input box
+    "\n".join((
+        'agy --settings \'{"tru',
+        'stedWorkspaces":["/tm',
+        'p/acme-100000/s/14349',
+        '3665252/scratchpad/li',
+        'veD"]}\' --mode accept',
+        '-edits',
+        'u1@testbox.local:/tmp',
+        '/acme-100000/s/143493',
+        '665252/scratchpad/liv',
+        "eD$ agy --settings '{",
+        '"trustedWorkspaces":[',
+        '"/tmp/acme-100000/s/1',
+        '43493665252/scratchpa',
+        'd/liveD"]}\' --mode ac',
+        'cept-edits',
+        '',
+        '      ▄▀▀▄',
+        '     ▀▀▀▀▀▀',
+        '    ▀▀▀▀▀▀▀▀',
+        '   ▄▀▀    ▀▀▄',
+        '  ▄▀▀      ▀▀▄',
+        '',
+        '  Antigravity CLI 1.6',
+        '  user.name1@sample.i',
+        '  /tmp/acme-100000/s/',
+        '',
+        '─────────────────────',
+        '> a draft the user',
+        '  has not sent that',
+        '  is long enough to',
+        '  wrap',
+        '─────────────────────',
+        '         accept-edits',
+    )))
+
+AGY_DRAFT_HALF = (  # the same draft on a wide pane
+    "\n".join((
+        'agy --settings \'{"trustedWorkspaces":["/tmp/acme-100000/s/123456789012/scratchpad/liveD"]}\' --m',
+        'ode auto',
+        'u1@testbox.local:/tmp/acme-100000/s/123456789012/scratchpad/liveD$ agy --settings \'{"trustedWor',
+        'kspaces":["/tmp/acme-100000/s/123456789012/scratchpad/liveD"]}\' --mode auto',
+        '',
+        '      ▄▀▀▄        Antigravity CLI 1.6.1',
+        '     ▀▀▀▀▀▀       user.name1@sample.io',
+        '    ▀▀▀▀▀▀▀▀      /tmp/acme-100000/s/123456789012/scratchpad/liveD',
+        '   ▄▀▀    ▀▀▄',
+        '  ▄▀▀      ▀▀▄',
+        '',
+        '───────────────────────────────────────────────────────────────────────────────────────────────',
+        '> a draft the user has not sent',
+        '───────────────────────────────────────────────────────────────────────────────────────────────',
+    )))
+
+AGY_BUSY_NARROW = (  # agy at work: the sent prompt in the box, its output, and no footer
+    "\n".join((
+        'agy --settings \'{"tru',
+        'stedWorkspaces":["/tm',
+        'p/acme-100000/s/14349',
+        '3665252/scratchpad/li',
+        'veD"]}\' --mode auto -',
+        "-prompt-interactive '",
+        'PROBE-BUSY Run in the',
+        ' shell in the foregro',
+        "und: sleep 25'",
+        'u1@testbox.local:/tmp',
+        '/acme-100000/s/143493',
+        '665252/scratchpad/liv',
+        "eD$ agy --settings '{",
+        '"trustedWorkspaces":[',
+        '"/tmp/acme-100000/s/1',
+        '43493665252/scratchpa',
+        'd/liveD"]}\' --mode au',
+        'to --prompt-interacti',
+        "ve 'PROBE-BUSY Run in",
+        ' the shell in the for',
+        "eground: sleep 25'",
+        '',
+        '      ▄▀▀▄',
+        '     ▀▀▀▀▀▀',
+        '    ▀▀▀▀▀▀▀▀',
+        '   ▄▀▀    ▀▀▄',
+        '  ▄▀▀      ▀▀▄',
+        '',
+        '  Antigravity CLI 1.6',
+        '  user.name1@sample.i',
+        '  Gemini Neon (High)',
+        '  /tmp/acme-100000/s/',
+        '',
+        '──────────────────',
+        '> PROBE-BUSY Run in',
+        '  the shell in the',
+        '  foreground: sleep',
+        '  25',
+        '',
+        '○ Thought for 5.7s',
+        '○ Running (ctrl+o to',
+        'expand)',
+        '⣽  Running command...',
+        '─────────────────────',
+        '> Auto mode: edit...',
+        '─────────────────────',
+        'esc to cancel',
+    )))
+
+AGY_COMMAND_NARROW = (  # the command prompt on a narrow pane: its own ─ line, the menu and the footer below
+    "\n".join((
+        'agy --settings \'{"trustedWorkspaces":["/tmp/c',
+        'laude-1000/s/123456789012/scratchpad/liveD"]}',
+        "' --mode accept-edits --prompt-interactive 'P",
+        'ROBE-NARROW Run exactly this in the shell, on',
+        "ce: touch made-a.txt > /dev/null'",
+        'u1@testbox.local:/tmp/acme-100000/s/143493665',
+        '252/scratchpad/liveD$ agy --settings \'{"trust',
+        'edWorkspaces":["/tmp/acme-100000/s/1434936652',
+        '52/scratchpad/liveD"]}\' --mode accept-edits -',
+        "-prompt-interactive 'PROBE-NARROW Run exactly",
+        ' this in the shell, once: touch made-a.txt >',
+        "/dev/null'",
+        '',
+        '      ▄▀▀▄',
+        '     ▀▀▀▀▀▀',
+        '    ▀▀▀▀▀▀▀▀',
+        '   ▄▀▀    ▀▀▄',
+        '  ▄▀▀      ▀▀▄',
+        '',
+        '  Antigravity CLI 1.6.1',
+        '  user.name1@sample.io (Some Plan Name)',
+        '  Gemini Neon (High)',
+        '  /tmp/acme-100000/s/123456789012/scratchpad/',
+        '',
+        '──────────────────────────────────────────',
+        '> PROBE-NARROW Run exactly this in the',
+        '  shell, once: touch made-a.txt > /dev/null',
+        '',
+        '● Ran (touch made-a...) (ctrl+o to expand)',
+        '',
+        'Command',
+        '─────────────────────────────────────────────',
+        '',
+        'Requesting permission for:',
+        '   touch made-a.txt > /dev/null',
+        '',
+        'Run this command?',
+        '> 1. Yes, run command',
+        '  2. Yes, and always allow in this',
+        'conversation for commands that start with',
+        "'touch'",
+        '  3. Yes, and always allow for commands that',
+        "start with 'touch' (Persist to",
+        'settings.json)',
+        '  4. No, cancel',
+        '',
+        '  ↑/↓ Navigate · tab Amend · ctrl+g edit/expa',
+        'esc to cancel',
+    )))
+
+AGY_WIDE_DIVIDER = (  # the divider sample: a long ─── line inside the command, wrapped to column 0
+    "\n".join((
+        '  cat >',
+        '  /tmp/acme-100000/s/123456789012/scratchpad/divider',
+        '  -out.md',
+        "  <<'EOF'",
+        '  Title',
+        '  ─────────────────────────',
+        '  ──────────────────────────────────────────────────',
+        '  ──────────────────────────────────────────────────',
+        '  ──────────────────────────────',
+        '  Text',
+        '  EOF',
+        '',
+        '○ Thought for 4.8s (Command execution requires t...)',
+        '● Ran (cat > /tmp/claude-10...) (ctrl+o to expand)',
+        '',
+        'Command',
+        '─────────────────────────────────────────────────────',
+        '',
+        'Requesting permission for:',
+        '   cat >',
+        '/tmp/acme-100000/s/123456789012/scratchpad/divi',
+        'der-out.md',
+        "<<'EOF'",
+        '   Title',
+        '   ─────────────────────────',
+        '',
+        '───────────────────────────────────────────────',
+        '───────────────────────────────────────────────',
+        '────────────────────────────────────',
+        '   ⋯ (2 lines hidden)',
+        '',
+        'Run this command?',
+        '> 1. Yes, run command',
+        '  2. Yes, and always allow in this conversation for',
+        "commands that start with 'cat'",
+        '  3. Yes, and always allow for commands that start',
+        "with 'cat' (Persist to settings.json)",
+        '  4. No, cancel',
+        '',
+        '  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand comma',
+        'esc to cancel       accept-edits · Gemini Neon · high',
+    )))
+
+CLAUDE_DIVIDER = (  # the same file, in Claude Code's prompt
+    "\n".join((
+        '  ──────────────────────────────',
+        '  Text',
+        '  EOF',
+        '',
+        '  Writing a short divider sample file to the',
+        '  scratchpad',
+        '  ⎿  $ cat > /tmp/acme-100000/s/123456789012/scratchp',
+        '     ad/divider-out.md <<\'EOF\'',
+        '     Title',
+        '     ─────────────────────────',
+        '     ────────────────────────────────────────────────',
+        '     ────────────────────────────────────────────────',
+        '     ──────────────────────────────────',
+        '     Text…',
+        '',
+        '─────────────────────────────────────────────────────',
+        ' Bash command',
+        ' Write a short divider sample file to the scratchpad',
+        '',
+        '╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌',
+        ' │ cat > /tmp/acme-100000/s/123456789012/scratchpad/',
+        ' │ divider-out.md <<\'EOF\'',
+        ' │ Title',
+        ' │ ─────────────────────────',
+        ' │ ─────────────────────────────────────────────────',
+        ' │ ─────────────────────────────────────────────────',
+        ' │ ────────────────────────────────',
+        ' │ Text',
+        ' │ EOF',
+        '╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌',
+        '',
+        ' Do you want to proceed?',
+        ' ❯ 1. Yes',
+        '   2. Yes, and always allow access to',
+        '      /tmp/acme-100000/s/123456789012/scratchpad',
+        '      from this project',
+        '   3. Yes, and switch to auto mode · auto mode',
+        '      handles these prompts for you',
+        '   4. No',
+        '',
+        ' tab to amend · esc to cancel',
+    )))
+
+
 class Agents(Base):
     """Each agent gets an empty data folder of its own; the helpers write what the real one writes."""
 
     def setUp(self):
         super().setUp()
         self.data = self.dir / "data"
-        for a in ("claude", "codex", "pi", "opencode", "hermes"):
+        for a in ("claude", "codex", "agy", "pi", "opencode", "hermes"):
             (self.data / a).mkdir(parents=True)
             self.cfg["agents"][a]["data_dir"] = str(self.data / a)
 
@@ -37,6 +344,8 @@ class Agents(Base):
         jid, pane = self.run_job(agent=agent, **kw)
         job = self.m.jobs[jid]
         self.state(pane, "working")
+        if agent == "agy":
+            self.h.screen = AGY_IDLE_HALF  # agy is up and shows its input line; a test sets another screen itself
         return job, [c for c in self.h.calls if c[0] == "run"][-1][2] if any(c[0] == "run" for c in self.h.calls) else ""
 
     def state(self, pane, status):
@@ -128,6 +437,700 @@ class Codex(Agents):
         self.m.tick()
         self.assertEqual((job["status"], job["target"]), ("working", 3))
 
+
+class AgyAgent(Agents):
+    """Antigravity CLI: one transcript_full.jsonl per conversation, under its brain folder."""
+
+    AGY_COMMAND = (
+        "● Ran (python3 -c \"import calc; print(calc.add(2,3))\") (ctrl+o to expand)\n\nCommand\n" + "─" * 95 + "\n"
+        "\nRequesting permission for:\n   python3 -c \"import calc; print(calc.add(2,3))\"\n\nRun this command?\n"
+        "> 1. Yes, run command\n"
+        "  2. Yes, and always allow in this conversation for commands that start with 'python3 -c\n"
+        "\"import calc; print(calc.add(2,3))'\"\n"
+        "  3. Yes, and always allow for commands that start with 'python3 -c \"import calc;\n"
+        "print(calc.add(2,3))'\" (Persist to settings.json)\n"
+        "  4. No, cancel\n\n"
+        "  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command\n"
+        "esc to cancel                  accept-edits · Gemini Neon · high · ⚑ 1 needs you · alt+[ agents\n")
+    AGY_MCP = (
+        "MCP\n" + "─" * 95 + "\n\norchprobe/nap\n\nAllow calling this tool?\n"
+        "> 1. Yes, allow tool call\n"
+        "  2. Yes, and always allow tool 'orchprobe/nap' in this conversation\n"
+        "  3. Yes, and always allow tool 'orchprobe/nap' (Persist to settings.json)\n"
+        "  4. No, deny tool call\n"
+        "  5. No, and always deny tool 'orchprobe/nap' in this conversation\n"
+        "  6. No, and always deny tool 'orchprobe/nap' (Persist to settings.json)\n\n"
+        "  ↑/↓ Navigate · tab Amend\n"
+        "esc to cancel                  accept-edits · Gemini Neon · high · ⚑ 1 needs you · alt+[ agents\n")
+    AGY_TRUST = (
+        "Accessing workspace:\n\n/tmp/acme-100000/s/123456789012/scratchpad/probe\n\nDo you trust the contents of this project?\n\n"
+        "Antigravity CLI requires permission to read, edit, and execute files here.\n\n"
+        "  Yes, I trust this folder\n> No, exit\n\n  ↑/↓ Navigate · enter Confirm\n"
+        + " " * 62 + "accept-edits · Gemini Neon · high\n")
+    AGY_TRUST_NARROW = (  # the same prompt on a 24-column screen: the option text wraps back to column 0
+        "Do you trust the\ncontents of this\nproject?\nAntigravity CLI requires\npermission to read,\n"
+        "edit, and execute files\nhere.\n\n> Yes, I trust this\nfolder\n  No, exit\n\n  ↑/↓ Navigate\n  enter Confirm\n")
+
+    def row(self, step, typ, source="MODEL", status="DONE", **kw):
+        return {"step_index": step, "source": source, "type": typ, "status": status,
+                "created_at": "2026-12-20T07:52:45Z", **kw}
+
+    def ask(self, job, text="do it"):
+        return self.row(0, "USER_INPUT", "USER_EXPLICIT",
+                        content=f"<USER_REQUEST>\n[{workers.marker(job)}] {text}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>x</ADDITIONAL_METADATA>")
+
+    def transcript(self, job, session="conv-1"):
+        return self.data / "agy" / "brain" / session / ".system_generated" / "logs" / "transcript_full.jsonl"
+
+    def settings_of(self, cmd):
+        parts = shlex.split(cmd)  # the settings are never on the command line: only the path of their file is
+        return json.loads(Path(parts[parts.index("--settings") + 1]).read_text())
+
+    def merged(self, cmd):
+        """The settings a read-only agy command passes: the merged ones, in the file next to the brief."""
+        return json.loads(Path(cmd[cmd.index("--settings") + 1]).read_text())
+
+    def test_turns(self):
+        job, cmd = self.start("agy", model="gemini-4-neon-high", effort="high")
+        self.assertIn("agy --mode auto --model gemini-4-neon-high --effort high --prompt-interactive ", cmd)
+        log = self.transcript(job)
+        lines(log, [self.ask(job)])
+        # other conversations: one with another job's marker, one whose first row is not ours at all
+        lines(self.transcript(job, "conv-0"), [self.row(0, "USER_INPUT", "USER_EXPLICIT", content="[orchmcp job w2 other] x")])
+        lines(self.transcript(job, "conv-2"), [self.row(0, "PLANNER_RESPONSE"), self.ask(job)])
+        self.m.tick()
+        self.assertEqual((job["session"], job["record"]), ("conv-1", str(log)))
+        lines(log, [self.row(1, "PLANNER_RESPONSE", model="m1", tool_calls=[
+                        {"name": "edit_file", "args": {"Path": f"{self.cwd}/hello.txt", "Target": "a", "Replacement": "b"}}]),
+                    self.row(2, "GENERIC", content="Made 1 replacement in hello.txt"),
+                    self.row(3, "PLANNER_RESPONSE", model="m1", content="RESULT 1")])
+        self.m.tick()
+        self.state(job["pane"], "done")  # herdr says done when agy ends its turn
+        self.check_three_turns(job)
+        lines(log, [self.row(4, "USER_INPUT", "USER_EXPLICIT", content="<USER_REQUEST>\nsecond\n</USER_REQUEST>"),
+                    self.row(5, "PLANNER_RESPONSE", model="m1", tool_calls=[
+                        {"name": "run_command", "args": {"CommandLine": "for i in $(seq 9); do sleep 3; done", "toolSummary": "tick"}}])])
+        self.m.cancel(job["id"])
+        self.assertEqual(self.h.calls[-1], ("keys", job["pane"], "esc"))
+        lines(log, [self.row(6, "GENERIC", status="CANCELED", content="Step was canceled")])
+        self.state(job["pane"], "idle")
+        self.clock.t += 10
+        self.assertEqual(self.got(job)["status"], "cancelled")
+
+    def test_denied_edit_is_not_listed_as_changed(self):
+        job, _ = self.start("agy")
+        lines(self.transcript(job), [
+            self.ask(job),
+            self.row(1, "PLANNER_RESPONSE", model="m1", tool_calls=[
+                {"name": "edit_file", "args": {"Path": f"{self.cwd}/hello.txt", "Target": "a", "Replacement": "b"}},
+                {"name": "write_file", "args": {"Path": f"{self.cwd}/new.txt", "Content": "x"}}]),
+            self.row(2, "GENERIC", status="ERROR", error="permission check failed for write_file", content="Encountered error in step execution"),
+            self.row(3, "GENERIC", status="ERROR", error="permission check failed for write_file", content="Encountered error in step execution"),
+            self.row(4, "PLANNER_RESPONSE", model="m1", content="Both were denied.")])
+        self.m.tick()
+        self.state(job["pane"], "done")
+        v = self.got(job)
+        self.assertEqual((v["status"], v["final"], v["files"]), ("done", "Both were denied.", []))
+
+    def test_error_message_fails_the_job(self):
+        job, _ = self.start("agy")
+        lines(self.transcript(job), [self.ask(job, "Say hi."),
+                                     self.row(1, "ERROR_MESSAGE", "SYSTEM_SDK", error="You have reached your quota")])
+        self.m.tick()
+        self.state(job["pane"], "idle")
+        v = self.got(job)
+        self.assertEqual((v["status"], v["reason"], v["final"]), ("failed", "error", "You have reached your quota"))
+
+    def test_background_command(self):
+        job, _ = self.start("agy")
+        log = self.transcript(job)
+        task = "1dcd7b74-4e55-4621-a870-c64de834130e/task-8"
+        lines(log, [self.ask(job, "run it in the background"),
+                    self.row(1, "PLANNER_RESPONSE", model="m1", tool_calls=[
+                        {"name": "run_command", "args": {"CommandLine": "sleep 20; echo finished", "toolSummary": "background sleep"}}]),
+                    self.row(2, "GENERIC", status="RUNNING",
+                             content=f"Tool is running as a background task with task id: {task}\nTask logs are available"),
+                    self.row(3, "PLANNER_RESPONSE", model="m1", content="Ending my turn while it runs.")])
+        self.state(job["pane"], "done")  # herdr already shows it done while the command runs
+        self.m.tick()
+        self.assertIsNone(self.got(job))  # answered, but the command is still running
+        lines(log, [self.row(4, "SYSTEM_MESSAGE", "SYSTEM",
+                             content=f'<SYSTEM_MESSAGE>\n[Message] content=Task id "{task}" finished with result:\nDuration: 20s\n</SYSTEM_MESSAGE>')])
+        self.assertIsNone(self.got(job))  # finished, but agy has not answered it yet
+        lines(log, [self.row(5, "PLANNER_RESPONSE", model="m1", content="It finished with code 0.")])
+        v = self.got(job)
+        self.assertEqual((v["status"], v["final"]), ("done", "It finished with code 0."))
+
+    def test_user_typing_on_while_a_command_is_open_reopens_the_turn(self):
+        job, _ = self.start("agy")
+        log = self.transcript(job)
+        task = "conv-1/task-8"
+        lines(log, [self.ask(job, "run it in the background"),
+                    self.row(1, "PLANNER_RESPONSE", model="m1", tool_calls=[
+                        {"name": "run_command", "args": {"CommandLine": "sleep 20", "toolSummary": "background sleep"}}]),
+                    self.row(2, "GENERIC", status="RUNNING", content=f"Tool is running as a background task with task id: {task}"),
+                    self.row(3, "PLANNER_RESPONSE", model="m1", content="Ending my turn while it runs.")])
+        self.state(job["pane"], "done")
+        self.m.tick()
+        self.assertIsNone(self.got(job))  # answered with an interim text, but the command is still running
+        lines(log, [self.row(4, "USER_INPUT", "USER_EXPLICIT", content="<USER_REQUEST>\nthanks, now stop it\n</USER_REQUEST>")])
+        self.state(job["pane"], "idle")
+        self.m.tick()
+        self.assertIsNone(self.got(job))  # the turn before is not over: the job must not end with the interim text
+        lines(log, [self.row(5, "PLANNER_RESPONSE", model="m1", content="Stopping it.")])
+        self.state(job["pane"], "done")
+        v = self.got(job)
+        self.assertEqual((v["status"], v["final"]), ("done", "Stopping it."))
+
+    def test_takes_text_only_on_agy_s_input_line(self):
+        job, _ = self.start("agy")
+        w = self.m._worker(job)
+        self.h.screen = AGY_IDLE_HALF
+        self.assertTrue(w.takes_text(job))
+        self.h.screen = AGY_BUSY_NARROW
+        self.assertTrue(w.takes_text(job))
+        self.h.screen = self.AGY_COMMAND  # a command prompt: Enter would answer it
+        self.assertFalse(w.takes_text(job))
+        self.h.screen = self.AGY_TRUST
+        self.assertFalse(w.takes_text(job))
+        with mock.patch.object(self.h, "read", side_effect=OSError("gone")):
+            self.assertFalse(w.takes_text(job))  # a screen we cannot read
+        self.assertTrue(workers.Worker(self.h, "x", {}).takes_text(job))  # the other agents as they are
+
+    def test_a_command_left_running_does_not_hold_the_job_for_ever(self):
+        job, _ = self.start("agy")
+        lines(self.transcript(job), [
+            self.ask(job, "start the dev server"),
+            self.row(1, "PLANNER_RESPONSE", model="m1", tool_calls=[
+                {"name": "run_command", "args": {"CommandLine": "./dev-server", "toolSummary": "dev server"}}]),
+            self.row(2, "GENERIC", status="RUNNING", content="Tool is running as a background task with task id: dev/task-1"),
+            self.row(3, "PLANNER_RESPONSE", model="m1", content="The dev server is running; I'll end my turn.")])
+        self.state(job["pane"], "done")
+        self.m.tick()
+        self.assertIsNone(self.got(job))
+        self.clock.t += workers.Agy.BACKGROUND_S  # nothing more in the transcript for this long
+        v = self.got(job)
+        self.assertEqual((v["status"], v["final"]), ("done", "The dev server is running; I'll end my turn."))
+
+    def test_a_canceled_background_command_does_not_hold_the_job(self):
+        job, _ = self.start("agy")
+        log = self.transcript(job)
+        task = "conv-1/task-9"
+        lines(log, [self.ask(job, "run it in the background"),
+                    self.row(1, "PLANNER_RESPONSE", model="m1", tool_calls=[
+                        {"name": "run_command", "args": {"CommandLine": "sleep 20", "toolSummary": "background sleep"}}]),
+                    self.row(2, "GENERIC", status="RUNNING",
+                             content=f"Tool is running as a background task with task id: {task}"),
+                    self.row(3, "PLANNER_RESPONSE", model="m1", content="Ending my turn while it runs.")])
+        self.state(job["pane"], "done")
+        self.m.tick()
+        self.assertIsNone(self.got(job))  # answered, but the command is still running
+        lines(log, [self.row(4, "SYSTEM_MESSAGE", "SYSTEM",
+                             content=f'<SYSTEM_MESSAGE>\n[Message] content=Task id "{task}" was canceled with result:\nUser canceled\n</SYSTEM_MESSAGE>')])
+        v = self.got(job)  # canceled: agy will not answer it again, so nothing holds the job
+        self.assertEqual((v["status"], v["final"]), ("done", "Ending my turn while it runs."))
+
+    def test_one_system_message_can_hold_several_task_results(self):
+        job, _ = self.start("agy")
+        log = self.transcript(job)
+        lines(log, [self.ask(job, "run both in the background"),
+                    self.row(1, "PLANNER_RESPONSE", model="m1", tool_calls=[
+                        {"name": "run_command", "args": {"CommandLine": "sleep 20", "toolSummary": "a"}},
+                        {"name": "run_command", "args": {"CommandLine": "sleep 30", "toolSummary": "b"}}]),
+                    self.row(2, "GENERIC", status="RUNNING", content="Tool is running as a background task with task id: t-1"),
+                    self.row(3, "GENERIC", status="RUNNING", content="Tool is running as a background task with task id: t-2"),
+                    self.row(4, "PLANNER_RESPONSE", model="m1", content="Both are running.")])
+        self.state(job["pane"], "done")
+        self.m.tick()
+        self.assertIsNone(self.got(job))
+        lines(log, [self.row(5, "SYSTEM_MESSAGE", "SYSTEM",
+                             content='[Message] Task id "t-1" finished with result:\n0\n'
+                                     '[Message] Task id "t-2" was canceled with result:\ncanceled')])
+        self.assertIsNone(self.got(job))  # t-1 finished: agy must still answer it
+        lines(log, [self.row(6, "PLANNER_RESPONSE", model="m1", content="Done.")])
+        self.assertEqual(self.got(job)["final"], "Done.")
+
+    def test_a_new_user_input_starts_with_no_open_tasks(self):
+        job, _ = self.start("agy")
+        log = self.transcript(job)
+        lines(log, [self.ask(job, "start the dev server"),
+                    self.row(1, "PLANNER_RESPONSE", model="m1", tool_calls=[
+                        {"name": "run_command", "args": {"CommandLine": "./dev-server", "toolSummary": "dev server"}}]),
+                    self.row(2, "GENERIC", status="RUNNING", content="Tool is running as a background task with task id: dev/task-1"),
+                    self.row(3, "PLANNER_RESPONSE", model="m1", content="The dev server is running.")])
+        self.state(job["pane"], "done")
+        self.m.tick()
+        self.assertIsNone(self.got(job))  # the dev server holds this turn
+        lines(log, [self.row(4, "USER_INPUT", "USER_EXPLICIT", content="<USER_REQUEST>\nthanks, now stop it\n</USER_REQUEST>"),
+                    self.row(5, "PLANNER_RESPONSE", model="m1", content="Stopping it.")])
+        v = self.got(job)  # the new turn is not held by the command left over from the earlier one
+        self.assertEqual((v["status"], v["final"]), ("done", "Stopping it."))
+
+    def test_a_first_row_that_is_not_an_object_is_skipped(self):
+        job, _ = self.start("agy")
+        lines(self.transcript(job, "conv-3"), [[1, 2], self.ask(job)])  # valid JSON, but not a row we know
+        lines(self.transcript(job), [self.ask(job)])
+        self.m.tick()
+        self.assertEqual(job["session"], "conv-1")  # the broken first row did not stop the search
+
+    def test_a_declined_command_ends_the_job_as_failed(self):
+        job, _ = self.start("agy")
+        lines(self.transcript(job), [
+            self.ask(job, "touch x1.txt"),
+            self.row(1, "PLANNER_RESPONSE", model="m1", tool_calls=[
+                {"name": "run_command", "args": {"CommandLine": "touch x1.txt", "toolSummary": "touch x1.txt"}}]),
+            self.row(2, "GENERIC", status="ERROR", content="Encountered error in step execution",
+                     error='permission check failed for unsandboxed "touch x1.txt": user denied permission to run command:\ntouch x1.txt\nDo not attempt to circumvent this denial.')])
+        self.m.tick()  # the session is found
+        self.state(job["pane"], "idle")  # herdr shows agy idle; nothing follows in the transcript
+        v = self.got(job)
+        self.assertEqual((v["status"], v["final"]), ("failed", "The user declined this: touch x1.txt"))
+
+    def test_report_note_says_the_tools_are_off(self):
+        job, _ = self.start("agy")
+        brief = Path(job["brief"]).read_text()
+        self.assertIn("- orchmcp's own tools are switched off in this session: do the work yourself, don't delegate it.", brief)
+        self.assertIn("still running in the background", brief)  # the background note is still there
+
+    def test_read_only_keeps_the_users_saved_rules(self):
+        (self.data / "agy/settings.json").write_text(json.dumps(
+            {"modelSelection": "gemini", "permissions": {"allow": ["run_command(git status)"],
+                                                         "ask": ["write_file(*.md)"], "deny": ["read_file(secrets)"]}}))
+        _, cmd = self.start("agy", role="planner")
+        parts = shlex.split(cmd)
+        self.assertEqual(parts.count("--settings"), 1)
+        s = self.settings_of(cmd)
+        self.assertNotIn("modelSelection", s)  # only the permissions leave the saved file
+        self.assertNotIn("gemini", cmd)  # and nothing of the saved settings is on the command line
+        self.assertEqual(s["permissions"], {"allow": ["run_command(git status)"], "ask": ["write_file(*.md)"],
+                                            "deny": ["read_file(secrets)", "write_file(*)"]})
+        _, cmd = self.start("agy")  # not read-only: no --settings
+        self.assertNotIn("--settings", cmd)
+
+    def test_missing_or_empty_saved_settings_mean_no_saved_rules(self):
+        _, cmd = self.start("agy", role="planner")  # no settings.json at all
+        self.assertEqual(self.settings_of(cmd), {"permissions": {"deny": ["write_file(*)"]}})
+        (self.data / "agy/settings.json").write_text("")
+        _, cmd = self.start("agy", role="planner")
+        self.assertEqual(self.settings_of(cmd), {"permissions": {"deny": ["write_file(*)"]}})
+
+    def test_a_broken_saved_settings_file_fails_the_start(self):
+        # the user's deny rules must not be lost silently: a saved file that exists and cannot be used stops the job
+        job = {"id": "w1", "cwd": str(self.cwd), "read_only": True, "brief": str(self.dir / "w1.md")}
+        w = self.m._worker({"agent": "agy"})
+        for bad in ("{broken", '["not an object"]'):
+            (self.data / "agy/settings.json").write_text(bad)
+            with self.assertRaisesRegex(workers.StartFailed, "settings"):
+                w.command(job)
+
+    def test_the_settings_file_is_used_even_without_a_flag(self):
+        # a read-only job's merged settings are always in a 0600 file next to the brief, never on the command line
+        job = {"id": "w1", "cwd": str(self.cwd), "read_only": True, "brief": str(self.dir / "w1.md")}
+        w = self.m._worker({"agent": "agy"})
+        Path(job["brief"]).with_suffix(".settings.json").write_text("stale")  # an old file of that name: not in the way
+        cmd = w.command(job)
+        self.assertEqual(cmd.count("--settings"), 1)  # no --settings was given: one of ours, and a path
+        p = Path(cmd[cmd.index("--settings") + 1])
+        self.assertEqual(p, self.dir / "w1.settings.json")
+        self.assertEqual(p.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(p.read_text()), {"permissions": {"deny": ["write_file(*)"]}})
+
+    def test_every_settings_flag_is_taken_out_and_merged_once(self):
+        (self.data / "agy/settings.json").write_text(json.dumps({"permissions": {"deny": ["saved-deny"]}}))
+        (self.cwd / "a.json").write_text(json.dumps({"theme": "a", "permissions": {"deny": ["first"]}}))
+        (self.cwd / "b.json").write_text(json.dumps({"permissions": {"deny": ["second"]}, "theme": "b"}))
+        job = {"id": "w1", "cwd": str(self.cwd), "read_only": True, "brief": str(self.dir / "w1.md")}
+        self.cfg["agents"]["agy"]["args"] = ["--mode", "auto", "--settings", "a.json", "--mode", "x"]
+        self.cfg["agents"]["agy"]["read_only_args"] = ["--settings=b.json"]
+        cmd = self.m._worker({"agent": "agy"}).command(job)
+        self.assertEqual(cmd.count("--settings"), 1)  # all of the user's taken out, exactly one added
+        s = self.merged(cmd)
+        self.assertEqual(s["theme"], "b")  # the later one wins for everything but the rules
+        self.assertEqual(s["permissions"]["deny"], ["saved-deny", "first", "second", "write_file(*)"])
+        self.assertNotIn("a.json", " ".join(cmd))  # the user's files stay off the command line
+        self.assertNotIn("b.json", " ".join(cmd))
+        # a model or effort value that looks like --settings is not the user's settings: it stays what it is
+        self.cfg["agents"]["agy"]["args"] = []
+        self.cfg["agents"]["agy"]["read_only_args"] = []
+        cmd = self.m._worker({"agent": "agy"}).command(dict(job, model="--settings=not-mine"))
+        self.assertEqual(cmd.count("--settings"), 1)  # ours only
+        self.assertIn("--settings=not-mine", cmd)
+
+    def test_send_goes_through_type_and_stops_at_a_prompt(self):
+        job, _ = self.start("agy")
+        w = self.m._worker(job)
+        w.send(job, "hello")  # Agents.start leaves agy's input line on the screen
+        self.assertIn(("prompt", job["pane"], "hello"), self.h.calls)
+        self.h.screen = "Run this command?\n> 1. Yes, run command\n  2. No, cancel\n\n  ↑/↓ Navigate · tab Amend\n"
+        with self.assertRaises(workers.NotReady):
+            w.send(job, "hello")  # a prompt came up between the check and the typing: nothing is typed
+        self.assertEqual(sum(c[0] == "prompt" for c in self.h.calls), 1)
+
+    def test_a_refused_send_changes_nothing(self):
+        self.cfg["agents"]["agy"]["record"] = False
+        job, _ = self.start("agy")
+        w = self.m._worker(job)
+        self.h.agent_state.pop(job["pane"])
+        self.m.tick()  # started
+        self.state(job["pane"], "idle")
+        self.m.tick()  # the first prompt goes in: the screen shows the input line
+        self.assertTrue(job["reports"]["prompted"])
+        self.h.screen = "Run this command?\n> 1. Yes, run command\n  2. No, cancel\n\n  ↑/↓ Navigate · tab Amend\n"
+        before = dict(job["reports"])
+        old = w.path(job, job["reports"]["turn"])
+        old.parent.mkdir(parents=True, exist_ok=True)
+        old.write_text("late report")
+        with self.assertRaises(workers.NotReady):
+            w.send(job, "more")
+        self.assertEqual(job["reports"], before)  # the turn is not advanced, nothing marked interrupted
+        self.assertEqual(old.read_text(), "late report")  # the old report is still there
+
+    def test_saved_settings_of_the_wrong_shape_are_left_out(self):
+        for bad in ('{"permissions": "nope"}', '{"permissions": {"deny": 5}}', '{"permissions": {"deny": null}}'):
+            (self.data / "agy/settings.json").write_text(bad)
+            _, cmd = self.start("agy", role="planner")
+            self.assertEqual(self.settings_of(cmd), {"permissions": {"deny": ["write_file(*)"]}})
+
+    def test_inline_settings_are_merged_into_the_settings_file(self):
+        (self.data / "agy/settings.json").write_text(json.dumps(
+            {"theme": "dark", "permissions": {"deny": ["read_file(secrets)"]}}))
+        self.cfg["agents"]["agy"]["args"] = ["--mode", "auto", "--settings", '{"theme": "light"}']
+        _, cmd = self.start("agy", role="planner")  # no permissions there: they come from the saved settings
+        self.assertEqual(cmd.count("--settings"), 1)  # the user's flag is taken out; the file's path is passed
+        s = self.settings_of(cmd)
+        self.assertEqual((s["theme"], s["permissions"]["deny"]), ("light", ["read_file(secrets)", "write_file(*)"]))
+        self.cfg["agents"]["agy"]["args"] = ["--mode", "auto", "--settings", '{"permissions": {"deny": ["mine"]}}']
+        _, cmd = self.start("agy", role="planner")  # its own permissions: the saved rules stay in, without duplicates
+        s = self.settings_of(cmd)
+        self.assertEqual((s.get("theme"), s["permissions"]["deny"]), (None, ["read_file(secrets)", "mine", "write_file(*)"]))
+        self.cfg["agents"]["agy"]["args"] = ["--mode", "auto", "--settings", '{"permissions": {"deny": ["mine"]}}']
+        _, cmd = self.start("agy")  # not read-only: the user's own flag is left as it is
+        self.assertIn("""--settings '{"permissions": {"deny": ["mine"]}}'""", cmd)
+
+    def test_a_settings_file_stays_off_the_command_line(self):
+        (self.dir / "briefs").mkdir()
+        job = {"id": "w1", "cwd": str(self.cwd), "read_only": True, "brief": str(self.dir / "briefs" / "w1.md")}
+        (self.cwd / "user.json").write_text(json.dumps({"theme": "light", "permissions": {"allow": ["run_command(ls)"]}}))
+        self.cfg["agents"]["agy"]["args"] = ["--mode", "auto", "--settings", "user.json"]  # relative to the job's folder
+        w = self.m._worker({"agent": "agy"})
+        cmd = w.command(job)
+        self.assertEqual(cmd.count("--settings"), 1)
+        p = Path(cmd[cmd.index("--settings") + 1])
+        self.assertEqual(p, self.dir / "briefs" / "w1.settings.json")  # next to the job's brief
+        self.assertNotIn("user.json", " ".join(cmd))  # the file and its contents stay off the command line
+        self.assertNotIn("run_command(ls)", " ".join(cmd))  # they may hold keys
+        self.assertEqual(p.stat().st_mode & 0o777, 0o600)  # created with that mode, never changed after
+        self.assertEqual(json.loads(p.read_text()),
+                         {"theme": "light", "permissions": {"allow": ["run_command(ls)"], "deny": ["write_file(*)"]}})
+        w.closed(job, True)
+        self.assertFalse(p.exists())
+
+    def test_a_settings_file_path_is_resolved(self):
+        home = self.dir / "home"
+        home.mkdir()
+        (home / "u.json").write_text('{"permissions": {"deny": ["mine"]}}')
+        job = {"id": "w1", "cwd": str(self.cwd), "read_only": True, "brief": str(self.dir / "w1.md")}
+        w = self.m._worker({"agent": "agy"})
+        self.cfg["agents"]["agy"]["args"] = ["--settings", "~/u.json"]
+        with mock.patch.dict(os.environ, {"HOME": str(home)}):
+            cmd = w.command(job)
+        s = json.loads(Path(cmd[cmd.index("--settings") + 1]).read_text())
+        self.assertEqual(s["permissions"]["deny"], ["mine", "write_file(*)"])
+
+    def test_a_broken_settings_value_fails_the_start(self):
+        job = {"id": "w1", "cwd": str(self.cwd), "read_only": True, "brief": str(self.dir / "w1.md")}
+        w = self.m._worker({"agent": "agy"})
+        for value in (str(self.dir / "missing.json"), "{broken", '{"permissions": 5,'):
+            self.cfg["agents"]["agy"]["args"] = ["--settings", value]
+            with self.assertRaisesRegex(workers.StartFailed, "settings"):
+                w.command(job)
+
+    def test_the_equals_form_of_settings_is_recognised(self):
+        job = {"id": "w1", "cwd": str(self.cwd), "read_only": True, "brief": str(self.dir / "w1.md")}
+        w = self.m._worker({"agent": "agy"})
+        self.cfg["agents"]["agy"]["args"] = ['--settings={"permissions": {"deny": ["mine"]}}']
+        cmd = w.command(job)
+        self.assertEqual(cmd.count("--settings"), 1)  # the equals form is taken out; one flag of ours is added
+        s = self.merged(cmd)
+        self.assertEqual(s["permissions"]["deny"], ["mine", "write_file(*)"])
+        (self.cwd / "u.json").write_text("{}")
+        self.cfg["agents"]["agy"]["args"] = ["--settings=u.json"]
+        cmd = w.command(job)
+        p = Path(cmd[cmd.index("--settings") + 1])
+        self.assertEqual(p, self.dir / "w1.settings.json")  # a file: the merged settings go next to the brief
+        self.assertEqual(json.loads(p.read_text())["permissions"]["deny"], ["write_file(*)"])
+
+    def test_rules_are_merged_never_lost(self):
+        (self.data / "agy/settings.json").write_text(json.dumps(
+            {"permissions": {"allow": ["saved-allow"], "ask": ["saved-ask"], "deny": ["saved-deny"]}}))
+        job = {"id": "w1", "cwd": str(self.cwd), "read_only": True, "brief": str(self.dir / "w1.md")}
+        self.cfg["agents"]["agy"]["args"] = [
+            "--settings", '{"theme": "light", "permissions": {"allow": ["given-allow"], "ask": ["given-ask"], '
+                          '"deny": ["given-deny", "saved-deny"], "extra": 1}}']
+        cmd = self.m._worker({"agent": "agy"}).command(job)
+        s = self.merged(cmd)
+        self.assertEqual(s["theme"], "light")  # the user's own keys stay
+        self.assertEqual(s["permissions"], {"allow": ["given-allow"], "ask": ["saved-ask", "given-ask"],
+                                            "deny": ["saved-deny", "given-deny", "write_file(*)"], "extra": 1})
+
+    def test_inline_settings_of_the_wrong_shape_fall_back_to_the_saved_ones(self):
+        (self.data / "agy/settings.json").write_text(json.dumps(
+            {"theme": "dark", "permissions": {"deny": ["read_file(secrets)"]}}))
+        self.cfg["agents"]["agy"]["args"] = ["--mode", "auto", "--settings", '{"permissions": 5, "theme": "light"}']
+        _, cmd = self.start("agy", role="planner")  # permissions of the wrong type: missing, the saved ones come
+        s = self.settings_of(cmd)
+        self.assertEqual((s["theme"], s["permissions"]["deny"]), ("light", ["read_file(secrets)", "write_file(*)"]))
+
+    def test_agy_menus(self):
+        options, at = prompt.menu(self.AGY_COMMAND)
+        self.assertEqual((at, [str(o) for o in options]), (0, [
+            "1. Yes, run command",
+            "2. Yes, and always allow in this conversation for commands that start with 'python3 -c \"import calc; print(calc.add(2,3))'\"",
+            "3. Yes, and always allow for commands that start with 'python3 -c \"import calc; print(calc.add(2,3))'\" (Persist to settings.json)",
+            "4. No, cancel"]))
+        for choice in ("4", "No, cancel", "4. No, cancel"):
+            self.assertEqual(prompt.pick(options, choice), 3)
+        moved = (self.AGY_COMMAND.replace("> 1. Yes, run command", "  1. Yes, run command")
+                                   .replace("  4. No, cancel", "> 4. No, cancel"))
+        self.assertEqual(prompt.menu(moved)[1], 3)  # the cursor may be on any option
+        self.assertTrue(prompt.same(self.AGY_COMMAND, moved))  # and only the cursor moved
+        self.assertIsNone(prompt.menu(self.AGY_COMMAND.split("  ↑/↓ Navigate")[0]))  # ">" alone is not a cursor
+        self.assertFalse(prompt.same("cat x > y", "cat x y"))
+        options, at = prompt.menu(self.AGY_MCP)
+        self.assertEqual((at, len(options)), (0, 6))
+        self.assertEqual([prompt.pick(options, c) for c in ("5", "No, deny tool call",
+                                                            "6. No, and always deny tool 'orchprobe/nap' (Persist to settings.json)")],
+                         [4, 3, 5])
+        options, at = prompt.menu(self.AGY_TRUST)  # no numbers in agy's trust prompt
+        self.assertEqual((at, [o.text for o in options]), (1, ["Yes, I trust this folder", "No, exit"]))
+        moved = (self.AGY_TRUST.replace("> No, exit", "  No, exit")
+                              .replace("  Yes, I trust this folder", "> Yes, I trust this folder"))
+        self.assertEqual((prompt.menu(moved)[1], prompt.same(self.AGY_TRUST, moved)), (0, True))
+
+    def test_agy_menus_that_wrap_on_a_narrow_screen(self):
+        options, at = prompt.menu(self.AGY_TRUST_NARROW)  # the option text wraps back to column 0
+        self.assertEqual((at, [(o.text, o.more) for o in options]), (0, [("Yes, I trust this", "folder"), ("No, exit", "")]))
+        self.assertEqual(prompt.pick(options, "Yes, I trust this folder"), 0)
+        moved = (self.AGY_TRUST_NARROW.replace("> Yes, I trust this", "  Yes, I trust this")
+                                   .replace("  No, exit", "> No, exit"))
+        self.assertEqual(prompt.menu(moved)[1], 1)  # the cursor may be on either option
+        self.assertTrue(prompt.same(self.AGY_TRUST_NARROW, moved))
+        orphan = self.AGY_TRUST_NARROW.replace("here.\n\n> Yes", "here.\n> Yes")  # a line above the first option belongs to none
+        self.assertIsNone(prompt.menu(orphan))
+
+    def test_a_wrapped_line_starting_with_gt_is_content_not_a_cursor(self):
+        menu = "Run this command?\n> 1. Yes\n  2. No\n\n  ↑/↓ Navigate · tab Amend\n"
+        self.assertFalse(prompt.same("foo bar >\n> out.txt\n\n" + menu, "foo bar >\n  out.txt\n\n" + menu))
+        moved = menu.replace("> 1. Yes", "  1. Yes").replace("  2. No", "> 2. No")
+        self.assertTrue(prompt.same(menu, moved))  # and the real cursor is still taken out
+
+    def test_a_changing_status_bar_below_the_footer_is_not_a_change(self):
+        changed = self.AGY_COMMAND.replace("esc to cancel", "⚑ 1 needs you · alt+[")  # the bar below the footer moves
+        self.assertTrue(prompt.same(self.AGY_COMMAND, changed))
+        self.assertFalse(prompt.same(self.AGY_COMMAND, self.AGY_COMMAND.replace("Run this command?", "Run that command?")))
+        self.assertFalse(prompt.same(self.AGY_COMMAND, self.AGY_COMMAND.replace("4. No, cancel", "4. No, maybe")))
+        old = "Run this command?\n> 1. Yes\n  2. No\n\n  ↑/↓ Navigate · tab Amend\n" + "output\n" * 6 + "A\n"
+        self.assertFalse(prompt.same(old, old.replace("A\n", "B\n")))  # a footer left over further up hides nothing
+
+    def test_waiting_sees_a_menu_wherever_it_is_on_the_screen(self):
+        self.assertTrue(prompt.waiting(self.AGY_COMMAND))
+        self.assertFalse(prompt.waiting("Gemini Neon · high · ⚑ 0 need you\n? for shortcuts\n"))  # agy idle
+        self.assertTrue(prompt.waiting(self.AGY_CMD_SPLIT))  # the footer broken between "↑/↓" and "Navigate"
+        # answered: the input box is below the footer, so agy is back to its prompt line
+        self.assertFalse(prompt.waiting(self.AGY_COMMAND + "\n" + "─" * 20 + "\n> hi\n" + "─" * 20 + "\n"))
+
+    AGY_CMD_SPLIT = (AGY_COMMAND  # the footer broken between "↑/↓" and "Navigate", as a narrow pane wraps it
+                     .replace("  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command",
+                              "  ↑/↓\n Navigate · tab Amend · ctrl+g edit/expand command"))
+
+    def test_still_ignores_below_the_menu_but_not_the_head(self):
+        moved = (self.AGY_COMMAND.replace("> 1. Yes, run command", "  1. Yes, run command")
+                                   .replace("  4. No, cancel", "> 4. No, cancel"))
+        self.assertTrue(prompt.still(self.AGY_COMMAND, moved))
+        self.assertFalse(prompt.still(self.AGY_COMMAND, self.AGY_COMMAND.replace("Run this command?", "Run that command?")))
+        self.assertFalse(prompt.still(self.AGY_COMMAND, self.AGY_COMMAND.replace("4. No, cancel", "4. No, maybe")))
+        self.assertFalse(prompt.still(self.AGY_COMMAND, "no menu here"))
+
+    def test_still_rejects_shell_lines_below_the_menu(self):
+        old = " Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n tab to amend · esc to cancel\n"
+        for hint in ("tab to amend", "esc to cancel", "ctrl+x r to report unwanted prompt"):
+            self.assertTrue(prompt.still(old, old.replace("tab to amend · esc to cancel", hint)), hint)
+        for line in ("/ # echo pending", "Enter passphrase for key '/x'", "u1@box:~$ "):
+            self.assertFalse(prompt.still(old, old + line + "\n"), line)
+
+    def test_fuzzy_digits_do_not_collide_with_a_literal_hash(self):
+        def screen(name):
+            return f"cat > {name}\n" + "─" * 40 + "\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n"
+        self.assertTrue(prompt.same(screen("issue-1.md"), screen("issue-2.md")))  # above the ─ line, digits count as equal
+        self.assertTrue(prompt.still(screen("issue-1.md"), screen("issue-2.md")))
+        self.assertFalse(prompt.same(screen("issue-#.md"), screen("issue-2.md")))  # a literal "#" is not a digit run
+        self.assertFalse(prompt.still(screen("issue-#.md"), screen("issue-2.md")))
+
+    def test_whole_screen_is_shown_and_compared(self):
+        self.assertIn("divi", prompt.excerpt(AGY_WIDE_DIVIDER))
+        self.assertIn("der-out.md", prompt.excerpt(AGY_WIDE_DIVIDER))
+        self.assertIn("divider-out.md", prompt.excerpt(CLAUDE_DIVIDER))
+        self.assertFalse(prompt.same(AGY_WIDE_DIVIDER, AGY_WIDE_DIVIDER.replace("divider", "other")))
+        self.assertFalse(prompt.still(AGY_WIDE_DIVIDER, AGY_WIDE_DIVIDER.replace("divider", "other")))
+        self.assertFalse(prompt.same(CLAUDE_DIVIDER, CLAUDE_DIVIDER.replace("divider-out.md", "other-out.md")))
+        self.assertFalse(prompt.still(CLAUDE_DIVIDER, CLAUDE_DIVIDER.replace("divider-out.md", "other-out.md")))
+        # a blinking mark and a counter above the last ─ line do not count as a change
+        screen = "● Running… (12s)\n" + "─" * 40 + "\n Do you want to proceed?\n sleep 10\n ❯ 1. Yes\n   2. No\n"
+        self.assertTrue(prompt.same(screen, screen.replace("● Running… (12s)", "  Running… (13s)")))
+        self.assertFalse(prompt.same(screen, screen.replace("sleep 10", "sleep 20")))  # digits count from the ─ line on
+
+    def test_agy_footer_cut_off_still_counts(self):
+        cut = self.AGY_COMMAND.replace("  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command", "  ↑/↓ Navi")
+        self.assertTrue(prompt.waiting(cut))
+        self.assertFalse(prompt.ready(cut))
+        self.assertFalse(prompt.waiting(" ❯ 1. Yes\n   2. No\n Enter to select · ↑/↓ to navigate · Esc to cancel\n"))  # other agents
+
+    def test_a_footer_broken_over_two_lines_is_still_found(self):
+        self.assertTrue(prompt.waiting(self.AGY_CMD_SPLIT))
+        self.assertFalse(prompt.ready(self.AGY_CMD_SPLIT))
+        options, at = prompt.menu(self.AGY_CMD_SPLIT)  # the cursor is found below a wrapped footer
+        self.assertEqual((at, len(options)), (0, 4))
+        moved = (self.AGY_CMD_SPLIT.replace("> 1. Yes, run command", "  1. Yes, run command")
+                                   .replace("  4. No, cancel", "> 4. No, cancel"))
+        self.assertEqual(prompt.menu(moved)[1], 3)
+        self.assertTrue(prompt.same(self.AGY_CMD_SPLIT, moved))
+
+    def wrap(self, text, width=24):
+        """The screen a pane `width` columns wide shows: every line wrapped, continuations at column 0."""
+        out = []
+        for line in text.split("\n"):
+            out.extend(textwrap.wrap(line, width, break_on_hyphens=False) if line.strip() else [""])
+        return "\n".join(out)
+
+    def test_a_command_prompt_on_a_24_column_pane(self):
+        narrow = self.wrap(self.AGY_COMMAND.replace("─" * 95, "─" * 24))  # the footer and the bar wrap to more lines
+        self.assertTrue(prompt.waiting(narrow))
+        self.assertFalse(prompt.ready(narrow))
+        options, at = prompt.menu(narrow)
+        self.assertEqual((at, len(options)), (0, 4))
+        self.assertTrue(prompt.same(self.AGY_COMMAND, narrow))  # the same prompt on a narrower pane
+
+    def test_ready_is_true_only_on_agy_s_input_line(self):
+        for screen in (AGY_IDLE_NARROW, AGY_IDLE_HALF, AGY_DRAFT_NARROW, AGY_DRAFT_HALF, AGY_BUSY_NARROW):
+            self.assertTrue(prompt.ready(screen))
+        earlier = "─" * 42 + "\n> an earlier message\n  wrapped by the pane\n\n● Ran (something) (ctrl+o to expand)\n"
+        for screen in (AGY_IDLE_NARROW, AGY_IDLE_HALF, AGY_DRAFT_NARROW, AGY_DRAFT_HALF, AGY_BUSY_NARROW):
+            self.assertTrue(prompt.ready(earlier + screen))  # an older message of the user above them
+
+    def test_ready_is_false_at_a_command_prompt_with_the_footer_cut_off(self):
+        lines = AGY_COMMAND_NARROW.splitlines()
+
+        def cut(after):
+            return "\n".join(lines[:next(i for i, l in enumerate(lines) if l.strip() == after) + 1])
+        self.assertFalse(prompt.ready(AGY_COMMAND_NARROW))
+        for after in ("Run this command?", "> 1. Yes, run command", "4. No, cancel"):
+            self.assertFalse(prompt.ready(cut(after)), after)
+        for screen in (self.AGY_COMMAND, self.AGY_MCP, self.AGY_TRUST, self.AGY_TRUST_NARROW, AGY_COMMAND_NARROW,
+                       "", "menu\n> 1. Yes\n  2. No", "u1@testbox.local:/tmp$ agy --mode auto\n"):
+            self.assertFalse(prompt.ready(screen))
+        # a command prompt whose command holds ─ and ">" lines of its own: the footer below the last one says it is
+        # a prompt, not the input line
+        screen = ("Command\n" + "─" * 20 + "\n\nRun this:\n" + "─" * 20 + "\n> yes\n" + "─" * 20 +
+                  "\n\nRun this command?\n> 1. Yes\n  2. No\n\n  ↑/↓ Navigate · tab Amend\n")
+        self.assertFalse(prompt.ready(screen))
+
+    def test_same_sees_text_below_a_claude_footer(self):
+        claude = " ❯ Yes\n   No\n\n Enter to select · ↑/↓ to navigate · Esc to cancel\nSome text below the footer\n"
+        self.assertTrue(prompt.same(claude, claude))
+        self.assertFalse(prompt.same(claude, claude.replace("Some text", "Other text")))
+
+    def test_excerpt_and_same_compare_the_prompt_only(self):
+        claude = ("● Creating an empty marker file in the requested folder\n"
+                  "  ⎿  $ touch /tmp/x/made.txt\n" + "─" * 40 + "\n"
+                  " Bash command\n Create an empty marker file in the requested folder\n" + "╌" * 40 + "\n"
+                  " touch /tmp/x/made.txt\n" + "╌" * 40 + "\n"
+                  " Do you want to proceed?\n ❯ 1. Yes\n   2. Yes, and always allow access to /tmp/x from this\n"
+                  "      project\n   3. No\n tab to amend · esc to cancel\n")
+        without = claude.replace("● Creating", "  Creating")
+        self.assertTrue(prompt.same(claude, without))  # the blinking mark above the ─ line is not the prompt
+        self.assertIn("⎿", prompt.excerpt(claude))  # the start of the command is shown
+        wide = claude.replace("─" * 40, "─" * 80).replace("╌" * 40, "╌" * 80)
+        self.assertTrue(prompt.same(claude, wide))  # only the pane got wider
+
+        def prompt90(first):
+            return "─" * 40 + "\n" + first + "\n" + "\n".join(f"  option line {i}" for i in range(86)) + "\n ❯ 1. Yes\n   2. No\n"
+        self.assertEqual(len(prompt90("Do you want to proceed?").splitlines()), 90)
+        self.assertFalse(prompt.same(prompt90("Do you want to proceed?"), prompt90("Do you want to stop?")))  # its first line counts
+
+    def test_agy_command_with_settings_in_the_users_own_command(self):
+        (self.cwd / "mine.json").write_text(json.dumps({"permissions": {"deny": ["mine"]}}))
+        self.cfg["agents"]["agy"]["command"] = ["agy", "--settings", "mine.json"]
+        job = {"id": "w1", "cwd": str(self.cwd), "read_only": True, "brief": str(self.dir / "w1.md")}
+        cmd = self.m._worker({"agent": "agy"}).command(job)
+        self.assertEqual(cmd.count("--settings"), 1)  # the user's one is taken out, one of ours is added
+        self.assertNotIn("mine.json", " ".join(cmd))
+        self.assertEqual(self.merged(cmd)["permissions"]["deny"], ["mine", "write_file(*)"])
+        reporter = self.m._worker({"agent": "agy", "reports": {"turn": 1, "done": []}}).command(job)
+        self.assertEqual(reporter.count("--settings"), 1)
+        self.assertNotEqual(reporter[0], "agy")  # herdr knows the executable
+
+    def test_a_shell_prompt_below_the_footer_is_news(self):
+        self.assertFalse(prompt.same(self.AGY_COMMAND, self.AGY_COMMAND + "\nu1@testbox.local:/tmp$ "))
+        # the bar's own noise is not news: "esc to cancel" and "⚑ N needs you" come and go between two screens
+        self.assertTrue(prompt.same(self.AGY_COMMAND,
+                                    self.AGY_COMMAND.replace("esc to cancel", "⚑ 1 needs you · alt+[")))
+
+    def test_same_number_of_lines_is_compared_line_by_line(self):
+        self.assertFalse(prompt.same("rm a b\n", "rm ab\n"))  # what is inside a line counts
+        self.assertFalse(prompt.same('touch "a b"\n', 'touch "a  b"\n'))  # a run of spaces is not one space
+        self.assertTrue(prompt.same("rm a b\n", "rm a b  \n"))  # only the right end is stripped
+        self.assertTrue(prompt.same("rm a b\n", "rm a b\n\n"))  # blank lines drop out
+        self.assertTrue(prompt.same(" ❯ 1. Yes\n", "   1. Yes\n"))  # a cursor marker is one space, its column stays
+        self.assertFalse(prompt.same(" ❯ 1. Yes\n", "  1. Yes\n"))  # one space less is a different line
+
+    def test_state_uses_the_screen_when_herdr_misses_the_prompt(self):
+        job, _ = self.start("agy")
+        w = self.m._worker(job)
+        self.assertEqual((w.state(job, "working"), w.state(job, "blocked")), ("working", "blocked"))  # only the rest
+        self.h.screen = "Run this command?\n> 1. Yes\n  2. No\n\n  ↑/↓ Navigate · tab Amend\n"
+        for st in ("idle", "done", "unknown"):
+            self.assertEqual(w.state(job, st), "blocked")
+        self.h.screen = "Gemini Neon · high · ⚑ 0 need you\n? for shortcuts\n"
+        self.assertEqual(w.state(job, "idle"), "idle")
+        with mock.patch.object(self.h, "read", side_effect=OSError("gone")):
+            self.assertEqual(w.state(job, "idle"), "idle")  # a screen we cannot read
+        self.assertEqual(workers.Worker(self.h, "x", {}).state(job, "idle"), "idle")  # the other agents do not look
+
+    def test_a_prompt_herdr_calls_idle_still_blocks_the_job(self):
+        job, _ = self.start("agy")
+        lines(self.transcript(job), [self.ask(job)])
+        self.m.tick()  # the session is found; the job is working
+        self.h.screen = ("● Ran (python3 -c \"import calc; print(calc.add(2,3))\") (ctrl+o to expand)\n\nRun this command?\n"
+                         "> 1. Yes, run command\n  2. No, cancel\n\n  ↑/↓ Navigate · tab Amend\n")
+        self.state(job["pane"], "idle")  # herdr's rules miss the prompt and call the pane idle
+        self.m.tick()
+        self.clock.t += 4
+        self.assertEqual(self.got(job)["status"], "blocked")
+        self.assertIn("Run this command?", job["screen"])
+
+        def keys(p, *ks):  # the pane moves agy's plain ">" cursor, and enter runs the chosen option
+            self.h.calls.append(("keys", p, *ks))
+            if ks == ("down",):
+                self.h.screen = (self.h.screen.replace("> 1. Yes, run command", "  1. Yes, run command")
+                                           .replace("  2. No, cancel", "> 2. No, cancel"))
+            elif ks == ("enter",):
+                self.h.screen = "Ran the command.\nDone.\n"
+        self.h.keys = keys
+        v = self.m.answer_prompt(job["id"], "2")
+        self.assertEqual((v["status"], v["prompt_answer"]), ("working", "2. No, cancel"))
+
+    def test_a_blocked_job_leaves_blocked_when_the_menu_is_gone(self):
+        job, _ = self.start("agy")
+        lines(self.transcript(job), [self.ask(job)])
+        self.m.tick()
+        self.h.screen = "Run this command?\n> 1. Yes\n  2. No\n\n  ↑/↓ Navigate · tab Amend\n"
+        self.state(job["pane"], "idle")
+        self.m.tick()
+        self.clock.t += 4
+        self.assertEqual(self.got(job)["status"], "blocked")
+        self.h.screen = "Ran the command.\nDone.\n? for shortcuts\n"  # answered in the pane, or agy moved on
+        self.m.tick()
+        self.assertEqual(job["status"], "working")
 
 class PiAgent(Agents):
     def msg(self, role, text="", **kw):
@@ -237,6 +1240,7 @@ class AnyHerdrAgent(Agents):
         self.procs[-1].code = 0
 
     def test_reports_through_a_file(self):
+        self.cfg["agents"]["agy"]["record"] = False  # agy is a full worker now; this is the record = false way
         job, _ = self.start("agy", model="gemini-4")
         self.h.agent_state.pop(job["pane"])
         self.m.tick()
@@ -245,7 +1249,7 @@ class AnyHerdrAgent(Agents):
         self.h.agent_state.pop(job["pane"])
         self.m.tick()  # herdr refused the first start: the shell was not ready
         self.m.tick()
-        self.assertEqual(self.h.started, [("agy", ["--mode", "accept-edits", "--model", "gemini-4"])] * 2)
+        self.assertEqual(self.h.started, [("agy", ["--mode", "auto", "--model", "gemini-4"])] * 2)
         for _ in range(9):
             self.m.tick()  # running: not started again
         self.assertEqual(len(self.h.started), 2)
@@ -276,6 +1280,39 @@ class AnyHerdrAgent(Agents):
         v = self.got(job)
         self.assertEqual(v["status"], "failed")
         self.assertIn("without writing its report", v["error"])
+
+    def test_a_reporter_of_agy_has_agy_s_safeguards(self):
+        self.cfg["agents"]["agy"]["record"] = False
+        job, _ = self.start("agy", role="planner")  # read-only: the deny rules come
+        w = self.m._worker(job)
+        self.assertIsInstance(w, workers.Reporter)
+        self.assertEqual(w.kind, "agy")
+        menu = "Run this command?\n> 1. Yes, run command\n  2. No, cancel\n\n  ↑/↓ Navigate · tab Amend\n"
+        self.h.screen = menu
+        self.assertEqual((w.state(job, "idle"), w.state(job, "working")), ("blocked", "working"))  # as Agy does
+        self.assertFalse(w.takes_text(job))
+        self.h.screen = AGY_IDLE_HALF
+        self.assertEqual(w.state(job, "idle"), "idle")
+        self.assertTrue(w.takes_text(job))
+        with mock.patch.object(self.h, "read", side_effect=OSError("gone")):
+            self.assertFalse(w.takes_text(job))
+            self.assertEqual(w.state(job, "idle"), "idle")
+        self.assertIn("shell command", " ".join(w.report_note(job)))  # the edit tools are off: the report goes by shell
+
+    def test_a_reporter_of_agy_waits_for_the_user_before_its_first_prompt(self):
+        self.cfg["agents"]["agy"]["record"] = False
+        job, _ = self.start("agy")
+        self.h.agent_state.pop(job["pane"])
+        self.m.tick()  # started
+        self.state(job["pane"], "idle")
+        self.h.screen = "Run this command?\n> 1. Yes, run command\n  2. No, cancel\n\n  ↑/↓ Navigate · tab Amend\n"
+        self.m.tick()
+        self.m.tick()
+        self.assertFalse(any(c[0] == "prompt" for c in self.h.calls))  # the prompt on the screen is the user's
+        self.h.screen = AGY_IDLE_HALF
+        self.m.tick()
+        prompts = [c for c in self.h.calls if c[0] == "prompt"]
+        self.assertIn(job["brief"], prompts[-1][2])  # the input line is up: the task goes in
 
     def test_a_cancelled_turn_does_not_shift_the_next_report(self):
         job, _ = self.start("cursor")
@@ -537,7 +1574,7 @@ class Common(Agents):
             self.chosen += ks
             self.h.screen += "\nClaude Code didn't start because this folder isn't trusted.\n$"
         self.h.keys = keys
-        v = self.m.answer_prompt(job["id"], "No, exit")
+        v = self.m.answer_prompt(job["id"], "No, exit")  # text below the menu: the prompt is over, not still there
         self.assertEqual((self.chosen, v["prompt_answer"], job["status"]), (["enter"], "No, exit", "starting"))
 
     def test_enter_that_does_nothing_is_reported(self):
@@ -640,6 +1677,13 @@ class Common(Agents):
         _, cmd = self.start("mine", role="tester")
         self.assertTrue(cmd.startswith("my-pi --session-id "))
         self.assertIn("Also: tester", json.dumps(mcp.tools(self.m)))
+
+    def test_an_agent_without_a_command_starts_its_kind(self):
+        p = self.dir / "k.toml"
+        p.write_text('[agents.mine]\nkind = "codex"\n')
+        self.cfg.update(agents=load_config(p)["agents"])
+        _, cmd = self.start("mine")
+        self.assertTrue(cmd.startswith("codex "), cmd)  # the program of its kind, not one called like the name
 
     def test_no_tools_inside_a_worker(self):
         for inside, n in ((True, 0), (False, len(mcp.TOOLS))):

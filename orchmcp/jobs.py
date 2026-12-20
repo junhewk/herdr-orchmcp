@@ -33,7 +33,6 @@ FOLLOWED = ("starting", "working", "blocked", "question", "done", *RESTING)
 # no contact, that it must still be closed there. `news` counts reports, so that two alike aren't taken for one.
 FAR = {"machine": None, "via": None, "offered": False, "sent": False, "away": None, "tries": 0, "drop": False, "news": 0, "unseen": False}
 BLOCKED_AFTER_S = 3  # a prompt that stays up this long is waiting for the user
-PROMPT_LINES = 15  # of the screen, shown with such a prompt
 CANCEL_SETTLE_S = 8  # an interrupted agent that recorded no end of its turn, and sits idle this long, has stopped
 INLINE_BRIEF_MAX = 100_000  # bytes; one argv string may not exceed 128 KiB on Linux
 
@@ -186,10 +185,13 @@ class Manager:
         self.changed = threading.Condition(self.lock)
         self.waiters = 0
         self._workers: dict[str, workers.Worker] = {}
+        self._report_workers: dict[str, workers.Worker] = {}
         self._links: dict[str, Link] = {}
+        self.caller = threading.local()  # the session id of the call now running in this thread
         self.live = False  # the monitor runs, so links may keep themselves current
         self.wake_due: float | None = None
         self.woken: str = ""
+        self._sweep_at: float | None = None  # when the settings-file sweep last ran
         self._load()
 
     # -- requester verbs ----------------------------------------------------------
@@ -236,7 +238,7 @@ class Manager:
                 "status": "queued", "pane": None, "tab": None, "session": None, "record": None, "socket": None,
                 "target": 1, "result": None, "question": None, "delivered": False, "error": None,
                 "cancel_requested": False, "created": self.clock(), "started": None, "finished": None,
-                "brief": None, "missing_since": None, **more,
+                "brief": None, "missing_since": None, "asker": getattr(self.caller, "session", None) or self.parent.session_id, **more,
             }
             if isolate and not job["machine"]:
                 job["cwd"], job["branch"] = context.make_worktree(cwd, jid, self.tag)
@@ -314,7 +316,12 @@ class Manager:
                 if not text.strip():
                     raise JobError("text is empty")
                 started = max(worker.turns(job) or [0])
-                worker.send(job, text)
+                try:
+                    worker.send(job, text)
+                except workers.NotReady:
+                    raise JobError(f"nothing was sent: the pane of {jid} ({job['pane']}) does not show "
+                                   f"{job.get('agent') or 'dsh'}'s input line. It may be at a prompt that is the user's to answer; "
+                                   "the user should look there") from None
                 job.update(status="working", target=started + 1, delivered=False, cancel_requested=False,
                            question=None, finished=None, started=self.clock())
                 self._save()
@@ -334,13 +341,18 @@ class Manager:
             job = self._get(jid)
             if job["status"] != "blocked":
                 raise JobError(f"{jid} is {job['status']}, not stopped at a prompt")
-            pane, shown = job["pane"], self._screen_tail(job, PROMPT_LINES)
-            if not prompt.same(shown, job["screen"]):  # what the user agreed to is not what is there now
+            pane = job["pane"]
+            try:
+                screen = self.h.read(pane, "visible")
+            except (HerdrError, OSError):
+                screen = None
+            shown = prompt.excerpt(screen) if screen is not None else "(unreadable)"
+            if screen is None or not prompt.same(shown, job["screen"]):  # what the user agreed to is not what is there now
                 job["screen"] = shown
                 self._save()
                 raise JobError(f"nothing was sent: {jid} no longer shows the prompt the user answered. Its screen now:\n{shown}\n"
                                "If that is another prompt, ask the user about it")
-            found = prompt.menu(self.h.read(pane))
+            found = prompt.menu(screen)
             if not found:
                 raise JobError(f"orchmcp can't make out the options of this prompt; the user has to answer it in pane {pane}")
             options, at = found
@@ -350,7 +362,13 @@ class Manager:
                 raise JobError(str(e)) from None
 
             def look():
-                now = prompt.menu(self.h.read(pane))
+                try:
+                    now_screen = self.h.read(pane, "visible")
+                except (HerdrError, OSError):
+                    return None
+                if not prompt.still(screen, now_screen):
+                    return None
+                now = prompt.menu(now_screen)
                 return now if now and now[0] == options else None
             for _ in range(len(options)):
                 if at == target:
@@ -362,9 +380,21 @@ class Manager:
                 at = moved[1]
             if at != target:
                 raise JobError(f"nothing was chosen: the cursor did not get to {str(options[target])!r}; the user has to answer it in pane {pane}")
+            try:
+                check = self.h.read(pane, "visible")
+            except (HerdrError, OSError):
+                check = None
+            final = prompt.menu(check) if check is not None else None
+            if not final or not prompt.still(screen, check) or final[0] != options or final[1] != target:
+                raise JobError(f"nothing was chosen: the prompt changed before Enter; the user has to answer it in pane {pane}")
             self.h.keys(pane, "enter")
             # Not "the menu is gone": an agent that exits leaves it on the screen, above what comes next.
-            if not dsh.wait_for(lambda: not prompt.same(self._screen_tail(job, PROMPT_LINES), shown), 5, 0.1):
+            def gone():
+                try:
+                    return not prompt.still(screen, self.h.read(pane, "visible"))
+                except (HerdrError, OSError):
+                    return True  # an unreadable screen counts as gone, as before
+            if not dsh.wait_for(gone, 5, 0.1):
                 raise JobError(f"the prompt is still there after choosing {str(options[target])!r}; the user should look at pane {pane}")
             self._unblock(job)
             self._save()
@@ -500,10 +530,31 @@ class Manager:
             for job in list(self.jobs.values()):
                 if job["status"] == "queued" and not job["sent"]:
                     changed |= self._advance(job)
+            changed |= self._sweep()
             self._maybe_wake(agents)
             if changed:
                 self._save()
                 self.changed.notify_all()
+
+    def _sweep(self) -> bool:
+        """Once a minute: clean up a settings file left behind when a pane went away without `_close_pane`
+        (a start that failed after the pane was made, a pane closed by hand, a failed or cancelled job)."""
+        now = self.clock()
+        if self._sweep_at is not None and now - self._sweep_at < 60:
+            return False
+        self._sweep_at = now
+        changed = False
+        for job in list(self.jobs.values()):
+            if job.get("machine") or job["status"] not in ("closed", "failed", "cancelled"):
+                continue
+            if not job.get("brief") or job.get("swept"):
+                continue
+            if job.get("pane") and self.h.pane(job["pane"]) is not None:
+                continue  # still there: agy may still need its settings file
+            if self._worker_closed(job):
+                job["swept"] = True
+                changed = True
+        return changed
 
     def run_monitor(self, stop: threading.Event, every: float = 1.5) -> None:
         self.live = True
@@ -733,6 +784,11 @@ class Manager:
         try:
             self._start(job)
         except Exception as e:
+            if not job.get("pane"):
+                try:
+                    self._worker(job).closed(job, False)  # a settings file next to the brief may be left behind
+                except Exception:
+                    pass  # the first error is the one that counts
             job.update(status="failed", error=f"start: {e if str(e) else type(e).__name__}", finished=self.clock())
         return True
 
@@ -741,6 +797,7 @@ class Manager:
         inline = brief.stat().st_size <= INLINE_BRIEF_MAX
         worker = self._worker(job)
         job.pop("given", None)
+        job["brief"] = str(brief)
         command, env = worker.prepare(job)
         tab, pane = self._place(job["cwd"], {"ORCHMCP_JOB": job["id"], **env})
         job.update(tab=tab, pane=pane, status="starting", started=self.clock(), brief=str(brief))
@@ -774,6 +831,8 @@ class Manager:
         out = {"agent": name, "role": role, "read_only": bool(r.get("read_only"))}
         for what, given in (("model", model), ("effort", effort)):
             v = given or (r.get(what) if own else "") or worker.spec.get(what) or ""
+            if v and str(v).startswith("-"):
+                raise JobError(f"{what} must not start with '-': {v!r} would be read as an option")
             if v and not worker.supports(what):
                 raise JobError(f"orchmcp can't set the {what} for {name}; set it in {name} itself, or in args under [agents.{name}]")
             names = worker.models() if v and what == "model" else None
@@ -784,6 +843,13 @@ class Manager:
 
     def _worker(self, job: dict) -> workers.Worker:
         name = job.get("agent") or "dsh"
+        if job.get("reports"):  # started by an older version: its worker follows a report file, not a session record
+            if name not in self._report_workers:
+                w = workers.make(self.h, name, {**self.cfg["agents"].get(name, {}), "record": False}, self.clock)
+                if w is None:
+                    raise JobError(f"unknown agent {name!r}; known: {', '.join(dict.fromkeys([*self.cfg['agents'], *workers.HERDR_KINDS]))}")
+                self._report_workers[name] = w
+            return self._report_workers[name]
         if name not in self._workers:
             spec = self.cfg["agents"].get(name, {})
             w = Dsh(self, spec) if (spec.get("kind") or name) == "dsh" else workers.make(self.h, name, spec, self.clock)
@@ -803,12 +869,14 @@ class Manager:
                 return False
             return self._resumed(job, worker.turns(job))
         state = (agents.get(job["pane"]) or {}).get("agent_status")
+        if st in RUNNING:
+            state = worker.state(job, state)  # some agents show a prompt herdr does not call blocked
         if worker.watch_blocked:
             if state == "blocked" and st != "blocked":
                 job["blocked_since"] = job.get("blocked_since") or now
                 if now - job["blocked_since"] < BLOCKED_AFTER_S:
                     return False
-                job.update(status="blocked", was=st, was_delivered=job["delivered"], delivered=False, screen=self._screen_tail(job, PROMPT_LINES))
+                job.update(status="blocked", was=st, was_delivered=job["delivered"], delivered=False, screen=self._excerpt(job))
                 return True
             if state == "blocked":
                 return False
@@ -845,8 +913,10 @@ class Manager:
             if self.h.pane(job["pane"]) is None:
                 job.update(status="closed" if st == "done" else "failed", finished=job["finished"] or now, unseen=st == "done",
                            error=job["error"] if st == "done" else "worker pane was closed")
+                self._worker_closed(job)
             elif st != "done":
                 job.update(status="failed", finished=now, error="worker exited; screen:\n" + self._screen_tail(job))
+                self._worker_closed(job)
             else:
                 return False
             return True
@@ -927,6 +997,12 @@ class Manager:
         parent = agents.get(self.parent.pane)
         if parent and parent.get("agent_status") in ("working", "blocked"):
             return  # try again once it settles
+        if self.parent.agent == "agy":  # agy can sit on a permission prompt herdr calls idle; typing there answers it
+            try:
+                if not prompt.ready(self.h.read(self.parent.pane)):
+                    return  # try again next tick
+            except (HerdrError, OSError):
+                return
         running = sum(1 for j in self.jobs.values() if j["status"] in RUNNING)
         parts = [f"{j['id']} " + ({"question": "has a question", "blocked": "is stopped at a prompt for the user", "closed": "done"}.get(j["status"], j["status"]))
                  + (f" on {j['machine']}" if j["machine"] else "") for j in pending]
@@ -1008,10 +1084,27 @@ class Manager:
 
     def _screen_tail(self, job: dict, n: int = 12) -> str:
         try:
-            lines = [l for l in self.h.read(job["pane"], "visible").splitlines() if l.strip()]
-            return "\n".join(lines[-n:])
+            return self._tail(self.h.read(job["pane"], "visible"), n)
         except (HerdrError, OSError):
             return "(unreadable)"
+
+    def _excerpt(self, job: dict) -> str:
+        try:
+            return prompt.excerpt(self.h.read(job["pane"], "visible"))
+        except (HerdrError, OSError):
+            return "(unreadable)"
+
+    def _worker_closed(self, job: dict) -> bool:
+        """Let a worker clean up after its pane is gone, as _close_pane does; whether it worked."""
+        try:
+            self._worker(job).closed(job, last=not any(
+                j is not job and j["cwd"] == job["cwd"] and j["status"] in LIVE and not j["machine"] for j in self.jobs.values()))
+            return True
+        except Exception:
+            return False
+
+    def _tail(self, screen: str, n: int) -> str:
+        return "\n".join([l for l in screen.splitlines() if l.strip()][-n:])
 
     def _given(self, job: dict) -> dict:
         """The parts of a brief that only the requester's own machine can write."""
@@ -1033,7 +1126,7 @@ class Manager:
             diff = [f"## Uncommitted changes on {hostname()}, the requester's machine (git diff {job['diff']}); your copy may lack them"
                     if where else f"## Current uncommitted changes (git diff {job['diff']})", "```diff",
                     context.diff(self.parent.cwd if where else job["cwd"], job["diff"], int(c["diff_chars"])), "```"]
-        talk = context.conversation_digest(self.parent.session_id, int(c["conversation_chars"])) if job["share_conversation"] else ""
+        talk = context.conversation_digest(job.get("asker") or self.parent.session_id, int(c["conversation_chars"])) if job["share_conversation"] else ""
         return {"role": self.cfg["roles"][job["role"]].get("instructions"), "after": after, "diff": diff, "talk": talk}
 
     def _write_brief(self, job: dict) -> Path:

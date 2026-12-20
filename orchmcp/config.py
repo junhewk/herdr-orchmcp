@@ -23,7 +23,8 @@ DEFAULTS: dict = {
     # Per agent: command, args (always added), read_only_args (added for planner and reviewer), model, effort,
     # data_dir (where it keeps its sessions, if moved). A new name needs `kind`: one of these, or any agent herdr knows.
     "agents": {
-        "agy": {"args": ["--mode", "accept-edits"]},
+        # accept-edits asks before every command; auto runs them in agy's sandbox and only asks about risky ones.
+        "agy": {"args": ["--mode", "auto"]},
         # "auto": Claude Code judges each action itself; only risky ones stop for the user.
         "claude": {"args": ["--permission-mode", "auto", "--disallowedTools", "AskUserQuestion,EnterPlanMode"],
                    "read_only_args": ["--disallowedTools", "Edit,Write,NotebookEdit"]},

@@ -72,11 +72,11 @@ def show_machines() -> int:
 
 
 def main(argv: list[str] | None = None) -> None:
-    ap = argparse.ArgumentParser(prog="orchmcp", description="Other coding agents as workers in herdr panes, for Claude Code / Codex over MCP.")
+    ap = argparse.ArgumentParser(prog="orchmcp", description="Other coding agents as workers in herdr panes, for agy, Claude Code / Codex over MCP.")
     ap.add_argument("--version", action="version", version=f"orchmcp {__version__}")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("mcp", help="run the MCP server on stdio (what Claude Code / Codex start)")
-    sub.add_parser("setup", help="link orchmcp into ~/.local/bin and register it with Claude Code and Codex")
+    sub.add_parser("mcp", help="run the MCP server on stdio (what agy, Claude Code / Codex start)")
+    sub.add_parser("setup", help="link orchmcp into ~/.local/bin and register it with agy, Claude Code and Codex")
     sub.add_parser("machines", help="check the other machines it can use")
     sub.add_parser("host", help="serve a requester on another machine (what its orchmcp starts here over SSH)")
     st = sub.add_parser("status", help="jobs of every requester session")

@@ -154,6 +154,9 @@ def result(call_id, payload):
 QUESTION = [{"id": "q", "question": "Use an f-string?", "multi_select": False,
              "options": [{"label": "Yes", "description": "rewrite"}, {"label": "No", "description": "keep"}]}]
 
+AGY_IDLE = "─" * 40 + "\n>\n" + "─" * 40 + "\n? for shortcuts\n"
+AGY_MENU = "Run this command?\n> 1. Yes, run command\n  2. No, cancel\n\n  ↑/↓ Navigate · tab Amend\nesc to cancel\n"
+
 
 class Clock:
     def __init__(self):
@@ -265,6 +268,11 @@ class JobFlow(Base):
         with self.assertRaises(JobError):
             self.m.delegate("x", after=["w9"])
 
+    def test_model_and_effort_must_not_start_with_a_dash(self):
+        for kw in ({"model": "-evil"}, {"effort": "-evil"}):
+            with self.assertRaises(JobError):
+                self.m.delegate("x", **kw)
+
     def test_question_then_answer_then_done(self):
         jid, pane = self.run_job()
         sid = self.a.boot(pane)
@@ -362,6 +370,19 @@ class JobFlow(Base):
         self.assertEqual(self.m.jobs[jid]["status"], "failed")
         self.assertIn("closed", self.m.jobs[jid]["error"])
 
+    def test_hand_closed_pane_calls_worker_closed(self):
+        jid, pane = self.run_job()
+        self.a.boot(pane)
+        self.m.tick()
+        closed = []
+        with mock.patch.object(self.m._worker(self.m.jobs[jid]), "closed", lambda job, last: closed.append(last)):
+            self.h.close(pane)
+            self.m.tick()  # grace
+            self.clock.t += 10
+            self.m.tick()
+        self.assertEqual(self.m.jobs[jid]["status"], "failed")
+        self.assertEqual(closed, [True])
+
     def test_worker_exit_fails_job_with_screen(self):
         jid, pane = self.run_job()
         self.a.boot(pane)
@@ -450,6 +471,258 @@ class JobFlow(Base):
         self.assertEqual(m2.delegate("next")["id"], "w2")
 
 
+class AgyMain(Base):
+    TRUST = " Trust this folder?\n\n ❯ No, exit\n   Yes, I trust this folder\n\n enter to confirm\n"
+
+    def blocked(self, screen=None):
+        jid, pane = self.run_job()
+        job = self.m.jobs[jid]
+        screen = screen or self.TRUST
+        job.update(status="blocked", was="working", was_delivered=False, delivered=False,
+                   blocked_since=self.clock(), screen="\n".join(l for l in screen.splitlines() if l.strip()))
+        self.h.screen = screen
+        return jid, pane, job
+
+    def test_reply_turns_not_ready_into_a_job_error(self):
+        jid = self.m.delegate("Fix greet", agent="agy")["id"]
+        job = self.m.jobs[jid]
+        job.update(status="done", session="agy-1", target=1, delivered=True, finished=self.clock())
+        before = (job["status"], job["target"], job["delivered"], job["started"], job["finished"])
+        with mock.patch.object(self.m._worker(job), "send", side_effect=workers.NotReady("prompt")):
+            with self.assertRaisesRegex(JobError, r"nothing was sent: the pane of w1 \([^)]+\) does not show agy's input line\."
+                                                   r" It may be at a prompt that is the user's to answer; the user should look there"):
+                self.m.reply(jid, "more")
+        self.assertEqual([c for c in self.h.calls if c[0] == "prompt"], [])
+        self.assertEqual((job["status"], job["target"], job["delivered"], job["started"], job["finished"]), before)
+
+    def claude_screen(self, at=0, command="touch /tmp/x/made-by-\n probe.txt"):
+        options = (("1. Yes",), ("2. Yes, and always allow access to", "/tmp/x", "from this project"),
+                   ("3. Yes, and switch to auto mode · auto mode", "handles these prompts for you"), ("4. No",))
+        lines = ["─" * 40, " Bash command", " Create an empty probe file", "╌" * 40, *command.splitlines(), "╌" * 40,
+                 " Do you want to proceed?"]
+        for i, option in enumerate(options):
+            lines.append((" ❯ " if i == at else "   ") + option[0])
+            lines += ["      " + rest for rest in option[1:]]
+        lines += ["", " tab to amend · esc to cancel" if at in (0, 3) else " esc to cancel"]
+        return "\n".join(lines) + "\n"
+
+    def claude_job(self, at=0):
+        state = {"at": at, "done": False}
+        jid, pane, job = self.blocked(self.claude_screen(at))
+        def keys(p, *ks):
+            self.h.calls.append(("keys", p, *ks))
+            for k in ks:
+                if k == "down":
+                    state["at"] = min(state["at"] + 1, 3)
+                elif k == "up":
+                    state["at"] = max(state["at"] - 1, 0)
+                elif k == "enter":
+                    state["done"] = True
+            self.h.screen = "working on it\n" if state["done"] else self.claude_screen(state["at"])
+        self.h.keys = keys
+        return jid, pane, job, state
+
+    def test_answer_prompt_chooses_4_and_2_when_the_hint_line_changes(self):
+        for choice, want in (("4. No", "4. No"), ("Yes, and always allow access to /tmp/x from this project",
+                                                    "2. Yes, and always allow access to /tmp/x from this project")):
+            jid, pane, job, state = self.claude_job()
+            v = self.m.answer_prompt(jid, choice)
+            self.assertEqual((v["prompt_answer"], v["status"]), (want, "working"))
+
+    def test_answer_prompt_refuses_when_the_command_changes_after_a_key(self):
+        jid, pane, job, state = self.claude_job()
+        real_keys = self.h.keys
+        def keys(p, *ks):
+            if ks == ("down",):
+                state["at"] = 1
+                self.h.screen = self.claude_screen(1, command="touch /tmp/x/other.txt")
+            else:
+                real_keys(p, *ks)
+        self.h.keys = keys
+        with mock.patch("orchmcp.dsh.time.sleep"), mock.patch("orchmcp.dsh.time.time", side_effect=range(1000)):
+            with self.assertRaisesRegex(JobError, "nothing was chosen"):
+                self.m.answer_prompt(jid, "4. No")
+        self.assertNotIn(("keys", pane, "enter"), self.h.calls)
+
+    def test_answer_prompt_refuses_when_the_command_changes_before_enter(self):
+        jid, pane, job = self.blocked(self.claude_screen())
+        seen = {"n": 0}
+        def read(p, *a, **k):
+            seen["n"] += 1
+            return self.claude_screen() if seen["n"] == 1 else self.claude_screen(command="touch /tmp/x/other.txt")
+        self.h.read = read
+        with self.assertRaisesRegex(JobError, "prompt changed before Enter"):
+            self.m.answer_prompt(jid, "1. Yes")
+        self.assertNotIn(("keys", pane, "enter"), self.h.calls)
+
+    def test_answer_prompt_enter_that_does_nothing_is_still_there_for_option_2(self):
+        jid, pane, job, state = self.claude_job()
+        real_keys = self.h.keys
+        def keys(p, *ks):
+            if ks == ("enter",):
+                self.h.calls.append(("keys", p, *ks))  # does nothing: the hint line changes only with the cursor
+            else:
+                real_keys(p, *ks)
+        self.h.keys = keys
+        with mock.patch("orchmcp.dsh.time.sleep"), mock.patch("orchmcp.dsh.time.time", side_effect=range(1000)):
+            with self.assertRaisesRegex(JobError, "still there after choosing"):
+                self.m.answer_prompt(jid, "Yes, and always allow access to /tmp/x from this project")
+        self.assertIn(("keys", pane, "enter"), self.h.calls)
+        self.assertEqual(job["status"], "blocked")
+
+    def test_prompt_lines_covers_the_visible_screen(self):
+        lines = [f"filler {i}" for i in range(20)] + ["Run this command?", "> 1. Yes", "  2. No", "", "  ↑/↓ Navigate · tab Amend"]
+        jid, pane, job = self.blocked("\n".join(lines) + "\n")
+        job["screen"] = job["screen"].replace("filler 0", "filler X")  # outside 15 lines, inside 60
+        with self.assertRaisesRegex(JobError, "nothing was sent"):
+            self.m.answer_prompt(jid, "1. Yes")
+        self.assertEqual([c for c in self.h.calls if c[0] == "keys"], [])
+
+    def test_sweep_cleans_up_a_settings_file_once_the_pane_is_gone(self):
+        jid = self.m.delegate("Fix greet", agent="agy")["id"]
+        job = self.m.jobs[jid]
+        settings = Path(job["brief"]).with_suffix(".settings.json")
+        settings.write_text("{}")
+        job.update(status="failed", error="boom")
+        self.m.tick()  # the pane is still there: agy may still need the file
+        self.assertTrue(settings.exists())
+        self.assertFalse(job.get("swept"))
+        job["pane"] = None
+        self.clock.t += 61  # the sweep runs at most once a minute
+        self.m.tick()
+        self.assertFalse(settings.exists())
+        self.assertTrue(job["swept"])
+
+    def test_sweep_retries_when_the_unlink_fails_once(self):
+        jid = self.m.delegate("Fix greet", agent="agy")["id"]
+        job = self.m.jobs[jid]
+        settings = Path(job["brief"]).with_suffix(".settings.json")
+        settings.write_text("{}")
+        job.update(status="failed", error="boom", pane=None)
+        orig_unlink = Path.unlink
+        failed = {"once": False}
+        def unlink(self, missing_ok=False):
+            if self == settings and not failed["once"]:
+                failed["once"] = True
+                raise PermissionError("nope")
+            return orig_unlink(self, missing_ok=missing_ok)
+        with mock.patch.object(Path, "unlink", unlink):
+            self.m.tick()
+            self.assertTrue(settings.exists())
+            self.assertFalse(job.get("swept"))  # the next sweep tries again
+            self.clock.t += 61
+            self.m.tick()
+        self.assertFalse(settings.exists())
+        self.assertTrue(job["swept"])
+
+    def test_failed_start_cleans_up_the_settings_file(self):
+        orig = workers.Worker.prepare
+        def prepare(self, job):
+            Path(job["brief"]).with_suffix(".settings.json").write_text("{}")  # what a worker leaves next to the brief
+            return orig(self, job)
+        with mock.patch.object(workers.Worker, "prepare", prepare), \
+             mock.patch.object(Manager, "_place", side_effect=RuntimeError("no pane")):
+            self.m.delegate("Fix greet", agent="agy")
+        job = self.m.jobs["w1"]
+        self.assertEqual(job["status"], "failed")
+        self.assertIn("no pane", job["error"])
+        self.assertTrue(Path(job["brief"]).exists())
+        self.assertFalse(Path(job["brief"]).with_suffix(".settings.json").exists())
+
+    def test_answer_prompt_moves_cursor_from_one_snapshot(self):
+        jid, pane, job = self.blocked()
+        def keys(p, *ks):
+            self.h.calls.append(("keys", p, *ks))
+            if ks == ("down",):
+                self.h.screen = self.h.screen.replace("❯ No, exit", "  No, exit").replace("   Yes", " ❯ Yes")
+            elif ks == ("enter",):
+                self.h.screen = "working on it\n"
+        self.h.keys = keys
+        v = self.m.answer_prompt(jid, "Yes, I trust this folder")
+        self.assertEqual((v["status"], v["prompt_answer"]), ("working", "Yes, I trust this folder"))
+        self.assertIn(("keys", pane, "enter"), self.h.calls)
+
+    def test_answer_prompt_initial_mismatch_updates_screen_and_sends_nothing(self):
+        jid, pane, job = self.blocked()
+        job["screen"] = "some older prompt"
+        with self.assertRaisesRegex(JobError, "(?s)nothing was sent:.*Trust this folder"):
+            self.m.answer_prompt(jid, "No, exit")
+        self.assertEqual(job["screen"], "\n".join(l for l in self.TRUST.splitlines() if l.strip()))
+        self.assertEqual([c for c in self.h.calls if c[0] == "keys"], [])
+
+    def test_answer_prompt_loop_rejects_a_different_prompt_with_same_options(self):
+        jid, pane, job = self.blocked()
+        def keys(p, *ks):
+            self.h.calls.append(("keys", p, *ks))
+            if ks == ("down",):
+                self.h.screen = " Trust that folder?\n\n   No, exit\n ❯ Yes, I trust this folder\n\n enter to confirm\n"
+        self.h.keys = keys
+        with self.assertRaisesRegex(JobError, "nothing was chosen"):
+            self.m.answer_prompt(jid, "Yes, I trust this folder")
+        self.assertNotIn(("keys", pane, "enter"), self.h.calls)
+
+    def test_answer_prompt_reads_again_before_enter(self):
+        jid, pane, job = self.blocked()
+        seen = {"n": 0}
+        def read(p, *a, **k):
+            seen["n"] += 1
+            return self.TRUST if seen["n"] == 1 else " Trust that folder?\n\n ❯ No, exit\n   Yes, I trust this folder\n\n enter to confirm\n"
+        self.h.read = read
+        with self.assertRaisesRegex(JobError, "prompt changed before Enter.*user has to answer it in pane"):
+            self.m.answer_prompt(jid, "No, exit")
+        self.assertNotIn(("keys", pane, "enter"), self.h.calls)
+
+    def test_asker_is_stored_at_creation_and_used_after_session_changes(self):
+        jid, pane = self.run_job()
+        job = self.m.jobs[jid]
+        self.assertEqual(job["asker"], "sess-1")
+        self.m.parent.session_id = "sess-2"  # agy and Codex send a new id with every call
+        job["share_conversation"] = True
+        with mock.patch.object(context, "conversation_digest", lambda sid, n: f"TALK OF {sid}"):
+            self.assertEqual(self.m._given(job)["talk"], "TALK OF sess-1")
+
+    def test_given_falls_back_for_a_job_without_asker(self):
+        jid, pane = self.run_job()
+        job = self.m.jobs[jid]
+        del job["asker"]
+        job["share_conversation"] = True
+        self.m.parent.session_id = "sess-new"
+        with mock.patch.object(context, "conversation_digest", lambda sid, n: f"TALK OF {sid}"):
+            self.assertEqual(self.m._given(job)["talk"], "TALK OF sess-new")
+
+    def test_parcel_uses_asker_for_a_job_on_another_machine(self):
+        jid, pane = self.run_job()
+        job = self.m.jobs[jid]
+        job["share_conversation"] = True
+        self.m.parent.session_id = "sess-2"
+        with mock.patch.object(context, "conversation_digest", lambda sid, n: f"TALK OF {sid}"):
+            parcel = self.m.parcel(job)
+        self.assertEqual(parcel["given"]["talk"], "TALK OF sess-1")  # _given ran here, with this job's asker
+
+    def test_worker_for_a_reports_job_is_a_reporter_cached_apart(self):
+        job = {"agent": "agy", "record": None, "reports": {"turn": 1, "done": []}}
+        reporter = self.m._worker(job)
+        self.assertIsInstance(reporter, workers.Reporter)
+        self.assertEqual((reporter.kind, reporter.spec.get("record")), ("agy", False))
+        self.assertIs(self.m._worker(job), reporter)
+        normal = self.m._worker({"agent": "agy"})
+        self.assertIsInstance(normal, workers.Agy)
+        self.assertIsNot(normal, reporter)
+        self.assertEqual(set(self.m._workers), {"agy"})
+        self.assertEqual(set(self.m._report_workers), {"agy"})
+
+    def test_brief_is_set_before_prepare(self):
+        seen = []
+        orig = workers.Worker.prepare
+        def spy(self, job):
+            seen.append(job.get("brief"))
+            return orig(self, job)
+        with mock.patch.object(workers.Worker, "prepare", spy):
+            jid, pane = self.run_job()
+        self.assertEqual(seen, [self.m.jobs[jid]["brief"]])
+        self.assertTrue(Path(seen[0]).exists())
+
+
 class Setup(unittest.TestCase):
     """A fake home, with `claude` and `codex` as small scripts on a PATH of their own."""
 
@@ -461,10 +734,15 @@ class Setup(unittest.TestCase):
         self.bin.mkdir()
         self.link = self.home / ".local/bin/orchmcp"
         self.codex = self.home / ".codex/config.toml"
+        self.agy_path = self.home / ".gemini/config/mcp_config.json"
         p = mock.patch.dict(os.environ, {"HOME": str(self.home), "PATH": str(self.bin)})
         p.start()
         self.addCleanup(p.stop)
         os.environ.pop("CODEX_HOME", None)
+        # Defaults, not whoever runs this: load_config() would read the real ~/.config/orchmcp/config.toml.
+        p = mock.patch.object(setup, "load_config", lambda *a, **k: load_config(self.home / "no-such-config.toml"))
+        p.start()
+        self.addCleanup(p.stop)
 
     def tool(self, name, body="exit 0"):
         f = self.bin / name
@@ -501,6 +779,173 @@ class Setup(unittest.TestCase):
         code, out = self.run_setup()
         self.assertEqual((code, out.count("already registered"), self.codex.read_text()), (0, 2, before))
 
+    def write_agy(self, data):
+        self.agy_path.parent.mkdir(parents=True, exist_ok=True)
+        self.agy_path.write_text(json.dumps(data, indent=2) + "\n")
+        return self.agy_path.read_text()
+
+    def test_agy_first_run_on_empty_config(self):
+        self.tool("agy")
+        self.agy_path.parent.mkdir(parents=True)
+        self.agy_path.write_text("")  # a fresh install leaves the file empty
+        code, out = self.run_setup()
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"agy: registered in {self.agy_path}", out)
+        self.assertEqual(json.loads(self.agy_path.read_text()), {"mcpServers": {"orchmcp": {
+            "command": str(self.link), "args": ["mcp"], "timeoutSeconds": 1860}}})
+        before = self.agy_path.read_text()
+        code, out = self.run_setup()
+        self.assertEqual((code, self.agy_path.read_text()), (0, before))
+        self.assertIn("agy: already registered", out)
+
+    def test_agy_first_run_keeps_other_servers_and_keys(self):
+        self.tool("agy")
+        self.write_agy({"other": 1, "mcpServers": {"other": {"command": "/opt/other", "args": []}}})
+        code, out = self.run_setup()
+        self.assertEqual(code, 0, out)
+        cfg = json.loads(self.agy_path.read_text())
+        self.assertEqual(cfg["other"], 1)
+        self.assertEqual(cfg["mcpServers"]["other"], {"command": "/opt/other", "args": []})
+        self.assertEqual(cfg["mcpServers"]["orchmcp"], {
+            "command": str(self.link), "args": ["mcp"], "timeoutSeconds": 1860})
+        before = self.agy_path.read_text()
+        self.assertIn("agy: already registered", self.run_setup()[1])
+        self.assertEqual(self.agy_path.read_text(), before)
+
+    def test_agy_new_file_gets_mode_600(self):
+        self.tool("agy")
+        self.assertIn("agy: registered in", self.run_setup()[1])
+        self.assertEqual(self.agy_path.stat().st_mode & 0o777, 0o600)
+
+    def test_agy_missing_timeout_is_added(self):
+        self.tool("agy")
+        for timeout in (None, 0):
+            entry = {"command": str(self.link), "args": ["mcp"], "note": "keep me"}
+            if timeout is not None:
+                entry["timeoutSeconds"] = timeout
+            self.write_agy({"mcpServers": {"orchmcp": entry}})
+            code, out = self.run_setup()
+            self.assertEqual(code, 0, out)
+            self.assertIn("added timeoutSeconds 1860", out)
+            self.assertEqual(json.loads(self.agy_path.read_text())["mcpServers"]["orchmcp"],
+                             {**entry, "timeoutSeconds": 1860})
+
+    def test_agy_existing_timeouts_and_other_servers_left_alone(self):
+        self.tool("agy")
+        for timeout, want in ((180, "calls stop after 180 s"), (1860, "agy: already registered"),
+                              (3600, "agy: already registered"), (-1, "agy: already registered")):
+            before = self.write_agy({"mcpServers": {"orchmcp": {
+                "command": str(self.link), "args": ["mcp"], "timeoutSeconds": timeout}}})
+            code, out = self.run_setup()
+            self.assertEqual((code, self.agy_path.read_text()), (0, before), timeout)
+            self.assertIn(want, out, timeout)
+            if 0 < timeout < 1860:
+                self.assertIn("1800 s", out)
+                self.assertIn(str(self.agy_path), out)
+        before = self.write_agy({"mcpServers": {"orchmcp": {"command": "/opt/other", "args": ["mcp"]}}})
+        code, out = self.run_setup()
+        self.assertEqual((code, self.agy_path.read_text()), (0, before))
+        self.assertIn(f"agy: has another orchmcp server, left as it is (see {self.agy_path})", out)
+
+    def test_agy_invalid_json_and_wrong_shapes_leave_file_alone(self):
+        self.tool("agy")
+        for text in ("{not json", '["mcpServers"]', '{"mcpServers": []}',
+                     '{"mcpServers": {"orchmcp": "not an object"}}'):
+            self.agy_path.parent.mkdir(parents=True, exist_ok=True)
+            self.agy_path.write_text(text)
+            code, out = self.run_setup()
+            self.assertEqual((code, self.agy_path.read_text()), (0, text))
+            self.assertIn(f"agy: could not edit {self.agy_path}:", out)
+            self.assertIn("Add this to it:", out)
+            self.assertIn(f'"command": "{self.link}"', out)
+            self.assertIn('"timeoutSeconds": 1860', out)
+
+    def test_agy_null_orchmcp_entry_is_not_an_object(self):
+        self.tool("agy")
+        before = '{"mcpServers": {"orchmcp": null}}'
+        self.agy_path.parent.mkdir(parents=True, exist_ok=True)
+        self.agy_path.write_text(before)
+        code, out = self.run_setup()
+        self.assertEqual((code, self.agy_path.read_text()), (0, before))
+        self.assertIn(f"agy: could not edit {self.agy_path}:", out)
+        self.assertIn("Add this to it:", out)
+
+    def test_agy_our_command_but_other_args_is_another_server(self):
+        self.tool("agy")
+        for entry in ({"command": str(self.link), "args": ["other"]},
+                      {"command": str(self.link), "args": ["mcp", "extra"]},
+                      {"command": str(self.link)}):
+            before = self.write_agy({"mcpServers": {"orchmcp": entry}})
+            code, out = self.run_setup()
+            self.assertEqual((code, self.agy_path.read_text()), (0, before), entry)
+            self.assertIn(f"agy: has another orchmcp server, left as it is (see {self.agy_path})", out)
+            self.assertNotIn("added timeoutSeconds", out)
+
+    def test_agy_duplicate_keys_leave_file_alone(self):
+        self.tool("agy")
+        for text in ('{"mcpServers": {}, "mcpServers": {}}',
+                     '{"mcpServers": {"orchmcp": {"command": "x"}, "orchmcp": {"command": "y"}}}'):
+            self.agy_path.parent.mkdir(parents=True, exist_ok=True)
+            self.agy_path.write_text(text)
+            code, out = self.run_setup()
+            self.assertEqual((code, self.agy_path.read_text()), (0, text))
+            self.assertIn(f"agy: could not edit {self.agy_path}:", out)
+            self.assertIn("Add this to it:", out)
+
+    def test_agy_non_finite_numbers_leave_file_alone(self):
+        self.tool("agy")
+        for text in ('{"mcpServers": {}, "big": 1e400}',
+                     '{"mcpServers": {"orchmcp": {"command": "x", "args": ["mcp"], "timeoutSeconds": 1e400}}}',
+                     '{"big": NaN}', '{"big": Infinity}', '{"big": -Infinity}'):
+            self.agy_path.parent.mkdir(parents=True, exist_ok=True)
+            self.agy_path.write_text(text)
+            code, out = self.run_setup()
+            self.assertEqual((code, self.agy_path.read_text()), (0, text))
+            self.assertIn(f"agy: could not edit {self.agy_path}:", out)
+            self.assertIn("Add this to it:", out)
+        with self.assertRaises(ValueError):
+            setup._dump_agy({"big": float("inf")})
+
+    def test_agy_deeply_nested_json_does_not_raise(self):
+        self.tool("agy")
+        text = "[" * 3000 + "]" * 3000
+        self.agy_path.parent.mkdir(parents=True, exist_ok=True)
+        self.agy_path.write_text(text)
+        code, out = self.run_setup()
+        self.assertEqual((code, self.agy_path.read_text()), (0, text))
+        self.assertIn(f"agy: could not edit {self.agy_path}:", out)
+
+    def test_agy_symlink_loop_does_not_raise(self):
+        self.tool("agy")
+        self.agy_path.parent.mkdir(parents=True, exist_ok=True)
+        self.agy_path.symlink_to(self.agy_path)
+        code, out = self.run_setup()
+        self.assertEqual(code, 0)
+        self.assertIn(f"agy: could not edit {self.agy_path}:", out)
+        self.assertIn("Add this to it:", out)
+        self.assertTrue(self.agy_path.is_symlink())
+
+    def test_write_refuses_a_file_changed_since_it_was_read(self):
+        path = self.home / "config.toml"
+        path.write_text('model = "x"\n')
+        setup._write(path, 'model = "y"\n', old='model = "x"\n')
+        self.assertEqual(path.read_text(), 'model = "y"\n')
+        path.write_text('model = "changed"\n')
+        with self.assertRaisesRegex(ValueError, "changed at the same moment"):
+            setup._write(path, 'model = "z"\n', old='model = "y"\n')
+        self.assertEqual(path.read_text(), 'model = "changed"\n')
+        self.assertEqual(list(self.home.glob("*.orchmcp-*")), [])  # the temporary file is gone
+
+    def test_finite_float_refuses_numbers_a_rewrite_would_change(self):
+        for text in ("1e-400", "9007199254740993.0", "1e400"):
+            with self.assertRaises(ValueError):
+                setup._finite_float(text)
+        self.assertEqual([setup._finite_float(t) for t in ("0.1", "1.50", "1e3")], [0.1, 1.5, 1000.0])
+
+    def test_finite_float_rejects_a_huge_exponent(self):
+        with self.assertRaises(ValueError):
+            setup._finite_float("1e9999999999999999999")
+
     def test_an_older_codex_entry_gets_the_ssh_variable(self):
         self.tool("codex")
         self.codex.parent.mkdir()
@@ -514,10 +959,11 @@ class Setup(unittest.TestCase):
     def test_missing_agents_are_skipped(self):
         code, out = self.run_setup()
         self.assertEqual(code, 0)
-        for s in ("Claude Code not found", "Codex not found", "none found"):
+        for s in ("Claude Code not found", "Codex not found", "agy not found", "none found"):
             self.assertIn(s, out)
         self.assertNotIn("default", out)
         self.assertFalse(self.codex.exists())
+        self.assertFalse(self.agy_path.exists())
 
     def test_a_default_that_is_missing_is_named(self):
         cfg = load_config(self.codex)  # no such file: the defaults
@@ -582,6 +1028,52 @@ class Wake(Base):
         self.m.tick()
         self.assertEqual(self.prompts(), [])
         self.h.agent_state["w1:p1"]["agent_status"] = "done"
+        self.m.tick()
+        self.assertEqual(len(self.prompts()), 1)
+
+    def test_no_wake_while_agy_sits_on_a_prompt(self):
+        self.m.parent.agent = "agy"
+        self.finish()
+        self.h.screen = "Allow calling this tool?\n> 1. Yes, allow tool call\n  2. No, deny tool call\n\n  ↑/↓ Navigate · tab Amend\n"
+        self.clock.t += 5
+        self.m.tick()
+        self.m.tick()
+        self.assertEqual(self.prompts(), [])  # typing there would answer the prompt
+        with mock.patch.object(self.h, "read", side_effect=OSError("gone")):
+            self.m.tick()  # a screen we cannot read: try later
+        self.assertEqual(self.prompts(), [])
+        self.h.screen = AGY_IDLE
+        self.m.tick()
+        self.assertEqual(len(self.prompts()), 1)
+
+    def test_no_wake_until_agy_input_line_is_shown(self):
+        self.m.parent.agent = "agy"
+        self.finish()
+        self.h.screen = AGY_MENU
+        self.clock.t += 5
+        self.m.tick()
+        self.m.tick()
+        self.assertEqual(self.prompts(), [])  # a menu is not positive evidence
+        self.h.screen = ""
+        self.m.tick()
+        self.assertEqual(self.prompts(), [])  # neither is an empty screen
+        self.h.screen = AGY_IDLE
+        self.m.tick()
+        self.assertEqual(len(self.prompts()), 1)
+
+    def test_no_wake_when_agy_screen_cannot_be_read_for_ready(self):
+        self.m.parent.agent = "agy"
+        self.finish()
+        self.clock.t += 5
+        with mock.patch.object(self.h, "read", side_effect=HerdrError("gone", "gone")):
+            self.m.tick()
+            self.m.tick()
+        self.assertEqual(self.prompts(), [])
+
+    def test_the_wake_still_goes_to_other_agents(self):
+        self.finish()
+        self.h.screen = "Allow calling this tool?\n> 1. Yes\n\n  ↑/↓ Navigate · tab Amend\n"  # not agy: no menu to answer
+        self.clock.t += 5
         self.m.tick()
         self.assertEqual(len(self.prompts()), 1)
 
@@ -723,6 +1215,37 @@ class Conversation(unittest.TestCase):
         self.assertEqual(out, "User: Call the probe ping tool once.\n\nAssistant: I’ll send one probe ping.\n\nAssistant: PROBE DONE")
         self.assertEqual(bad, "")
 
+    def test_digest_reads_agy_transcript(self):
+        sid = "agy-session-1"
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / sid / ".system_generated" / "logs" / "transcript_full.jsonl"
+            path.parent.mkdir(parents=True)
+            rows = [
+                {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+                 "content": "<USER_REQUEST>\nCall the nap tool once.\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: noon.\n</ADDITIONAL_METADATA>"},
+                # planner rows with only tool calls, and GENERIC tool results, carry no spoken text
+                {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "read_file"}]},
+                {"step_index": 2, "source": "MODEL", "type": "GENERIC", "content": "tool output"},
+                # only USER_EXPLICIT input is the user's
+                {"step_index": 3, "source": "MODEL", "type": "USER_INPUT", "content": "<USER_REQUEST>\nNot the user.\n</USER_REQUEST>"},
+                {"step_index": 4, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "It returned: slept 1s fine."},
+                "not json at all",
+                "null",
+                {"step_index": 5, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": ""},
+                {"step_index": 6, "source": "MODEL", "type": "SYSTEM_MESSAGE", "content": "system noise"},
+                {"step_index": 7, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "<USER_REQUEST>\nNow call it again.\n</USER_REQUEST>"},
+            ]
+            path.write_text("\n".join(json.dumps(r) for r in rows))
+            old_c, old_x, old_a = context.CLAUDE_PROJECTS, context.CODEX_SESSIONS, context.AGY_BRAIN
+            context.CLAUDE_PROJECTS = Path(d) / "no-claude-here"
+            context.CODEX_SESSIONS = Path(d) / "no-codex-here"
+            context.AGY_BRAIN = Path(d)
+            try:
+                out = context.conversation_digest(sid, 4000)
+            finally:
+                context.CLAUDE_PROJECTS, context.CODEX_SESSIONS, context.AGY_BRAIN = old_c, old_x, old_a
+        self.assertEqual(out, "User: Call the nap tool once.\n\nAssistant: It returned: slept 1s fine.\n\nUser: Now call it again.")
+
 
 class Protocol(Base):
     def test_initialize_and_tools(self):
@@ -762,6 +1285,102 @@ class Protocol(Base):
         self.assertEqual(self.m.parent.session_id, "th-42")
         s._call(4, {"name": "status", "_meta": {"threadId": 7}})  # non-string: ignored
         self.assertEqual(self.m.parent.session_id, "th-42")
+
+    def test_agy_initialize_sets_agent_and_meta_ids(self):
+        out = io.StringIO()
+        s = mcp.Server(self.m, out=out)
+        state_path = self.m.state_path
+        root = "antigravity.google/root_conversation_id"
+        conv = "antigravity.google/conversation_id"
+        # the parent starts as Claude Code: agy's _meta is ignored until initialize names agy
+        s._call(1, {"name": "status", "_meta": {root: "root-1"}})
+        self.assertEqual(self.m.parent.session_id, "sess-1")
+        s.handle({"jsonrpc": "2.0", "id": 2, "method": "initialize",
+                  "params": {"protocolVersion": "2025-06-18", "clientInfo": {"name": "antigravity-client"}}})
+        self.assertEqual(self.m.parent.agent, "agy")
+        s._call(3, {"name": "status", "_meta": {root: "root-1", conv: "sub-1"}})  # root wins over the subagent's
+        self.assertEqual(self.m.parent.session_id, "root-1")
+        self.assertEqual(self.m.state_path, state_path)  # computed once at construction
+        s._call(4, {"name": "status", "_meta": {conv: "sub-2"}})  # only the subagent id
+        self.assertEqual(self.m.parent.session_id, "sub-2")
+        s._call(5, {"name": "status"})  # no _meta: session_id stays
+        self.assertEqual(self.m.parent.session_id, "sub-2")
+        s._call(6, {"name": "status", "_meta": {root: 7}})  # non-string: ignored
+        self.assertEqual(self.m.parent.session_id, "sub-2")
+        s._call(7, {"name": "status", "_meta": {root: "", conv: "sub-3"}})  # empty root falls back
+        self.assertEqual(self.m.parent.session_id, "sub-3")
+
+    def test_concurrent_calls_keep_their_own_asker(self):
+        root = "antigravity.google/root_conversation_id"
+        out = io.StringIO()
+        s = mcp.Server(self.m, out=out)
+        s.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                  "params": {"protocolVersion": "2025-06-18", "clientInfo": {"name": "antigravity-client"}}})
+        held, release = threading.Event(), threading.Event()
+        orig_new = Manager._new
+        def slow_new(self_, *a, **k):
+            held.set()
+            release.wait(5)
+            return orig_new(self_, *a, **k)
+        with mock.patch.object(Manager, "_new", slow_new):
+            a = threading.Thread(target=s._call, args=(2, {"name": "delegate", "arguments": {"task": "Fix greet"}, "_meta": {root: "sess-A"}}))
+            a.start()
+            self.assertTrue(held.wait(5))
+            b = threading.Thread(target=s._call, args=(3, {"name": "status", "_meta": {root: "sess-B"}}))
+            b.start()
+            for _ in range(500):  # B overwrites the shared field before its call waits on the lock
+                if self.m.parent.session_id == "sess-B":
+                    break
+                threading.Event().wait(0.01)
+            else:
+                self.fail("B's call did not reach the shared session id")
+            release.set()
+            a.join(5)
+            b.join(5)
+        self.assertFalse(a.is_alive() or b.is_alive())
+        self.assertEqual(self.m.jobs["w1"]["asker"], "sess-A")
+        self.assertEqual(self.m.parent.session_id, "sess-B")  # the shared field still tracks the last call
+
+    def test_agy_inside_worker_lists_same_tools_and_instructions(self):
+        def agy_server(inside_worker):
+            out = io.StringIO()
+            s = mcp.Server(self.m, out=out, inside_worker=inside_worker)
+            s.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                      "params": {"protocolVersion": "2025-06-18", "clientInfo": {"name": "antigravity-client"}}})
+            s.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+            return out, s
+
+        outside_out, _ = agy_server(False)
+        inside_out, inside = agy_server(True)
+        outside = [json.loads(l) for l in outside_out.getvalue().splitlines()]
+        inside_msgs = [json.loads(l) for l in inside_out.getvalue().splitlines()]
+        self.assertEqual(inside_msgs[0]["result"]["instructions"], mcp.INSTRUCTIONS)
+        self.assertEqual(inside_msgs[0]["result"]["instructions"], outside[0]["result"]["instructions"])
+        self.assertEqual(inside_msgs[1]["result"]["tools"], outside[1]["result"]["tools"])
+        self.assertEqual([t["name"] for t in inside_msgs[1]["result"]["tools"]],
+                         ["delegate", "wait", "reply", "answer_prompt", "status", "result", "cancel", "close"])
+        jobs = len(self.m.jobs)
+        inside.handle({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                       "params": {"name": "delegate", "arguments": {"task": "Fix greet"}}})
+        last = json.loads(inside.out.getvalue().splitlines()[-1])
+        self.assertTrue(last["result"]["isError"])
+        self.assertEqual(last["result"]["content"][0]["text"],
+                         "orchmcp is off inside its own workers; do the work yourself")
+        self.assertEqual(len(self.m.jobs), jobs)  # still refused: no job may be created
+
+    def test_other_client_inside_worker_gets_no_tools(self):
+        out = io.StringIO()
+        s = mcp.Server(self.m, out=out, inside_worker=True)
+        s.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                  "params": {"protocolVersion": "2025-06-18", "clientInfo": {"name": "claude-code"}}})
+        s.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        s.handle({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                  "params": {"name": "delegate", "arguments": {"task": "Fix greet"}}})
+        msgs = [json.loads(l) for l in out.getvalue().splitlines()]
+        self.assertEqual(msgs[0]["result"]["instructions"], "Not available inside an orchmcp worker.")
+        self.assertEqual(msgs[1]["result"]["tools"], [])
+        self.assertTrue(msgs[2]["result"]["isError"])
+        self.assertEqual(self.m.jobs, {})
 
     def test_claude_initialize_ignores_meta_thread(self):
         out = io.StringIO()

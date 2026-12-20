@@ -2,7 +2,7 @@
 
 ## Goal
 
-A main agent (Claude Code or Codex) hands self-contained tasks to other coding agents in visible herdr
+A main agent (agy, Claude Code or Codex) hands self-contained tasks to other coding agents in visible herdr
 panes, as workers, planners or reviewers, from inside its own turn, through MCP tools. Context goes to workers and reports come
 back without the main agent spending tokens on transport. That means no relaying of files or
 results, no screen reading, and no CLI output to parse.
@@ -25,16 +25,23 @@ results, no screen reading, and no CLI output to parse.
 | The inject socket ignores the home screen and runs no slash commands | Each job starts with `dsh-tui -- "<brief>"`; there is no `/new` |
 | The session log `session.v4.jsonl.zstd` is written per event and readable live | Completion = `turn/end`; final answer = the last assistant text of the turn; files = edit/write/apply_patch calls |
 | Questions are `ask_user_question` tool calls with structured options; herdr shows `blocked` | Questions reach the main agent with their options. Answers are keys in the dialog: arrows for an option, the custom row for free text. Typed text on an option row is recorded as that option plus the text, so it isn't used |
+| agy (1.6.1) marks the selected option with a plain `>` and wraps long options back to the first column | `>` counts only above agy's `↑/↓ Navigate` line, and its numbered options must count up from 1; `same` keeps every other `>`, as in `cat a > b`. It compares the whole screen, as agy wraps a long `───` line of a command to the first column, where it looks like the edge of the prompt. Only what agents animate is ignored: agy's status bar, a blinking `●`, counters above the prompt |
+| agy passes its whole environment to MCP servers, names itself `antigravity-client`, and sends `antigravity.google/root_conversation_id` in `_meta` with each call | Pane and `ORCHMCP_JOB` need no setup; the digest comes from its transcript. Only `agy --server` has a server's environment instead of the pane's |
+| agy stops an MCP call after 180 s unless the server's entry has `timeoutSeconds`, which `agy mcp add` can't write | Setup edits `~/.gemini/config/mcp_config.json` itself |
+| agy's `--mode plan` edits files when told to; `permissions.deny` `write_file(*)` stops its edit tools, not its shell | Planner and reviewer get that rule through `--settings`, for their session only, on top of the rules the user has saved. These can hold secrets, so they go into a 0600 file next to the brief, not on the command line |
+| agy's `--mode accept-edits` asks before every command | Workers get `--mode auto` |
+| In a narrow pane agy's prompts wrap, and herdr's rules for them no longer match: it reports agy as idle | When herdr calls agy idle, orchmcp looks for agy's `↑/↓ Navigate` line itself, and a worker showing it is `blocked`. Text goes into an agy pane (wake-up, follow-up) only while its input box is on the screen, as Enter in a prompt would answer it |
 | Claude Code and Codex mark the selected option with `❯` or `›`. Claude Code's folder prompt has no numbers and starts on "No, exit"; Codex's have numbers | `answer_prompt` takes an option's whole text, or the number shown. It moves the cursor, and presses Enter only once the screen shows it there. If the screen isn't the one the requester was shown, nothing is sent |
 | dsh keeps the default model in a profile. The `dsh-tui` launcher only opens its own; `dsh --profile <name>` opens any | For dsh, `model` is a profile that has dsh-tui's bundle. A job with one starts as `dsh --profile <name> -- "<brief>"` |
 | dsh-tui's "never ask for approval" policy line makes small models think questions are banned | The brief states that questions are still allowed |
 | herdr `agent prompt` works on Claude/Codex panes; Claude Code exports `CLAUDE_CODE_SESSION_ID` and `HERDR_PANE_ID` to MCP servers | Wake by prompt; the conversation digest comes from `~/.claude/projects/*/<session>.jsonl` |
 | Codex (0.177.4) strips `HERDR_*` from MCP servers unless `env_vars` lists them, names itself in `initialize`, and sends its session id as `_meta.threadId` with each tool call | The session id arrives late: it is used for the digest (`~/.codex/sessions/**/rollout-*-<id>.jsonl`), never for the state file, which is named after the pane |
 
-## Agents (`workers.py`; checked live 2026-12-19)
+## Agents (`workers.py`; checked live 2026-12-19, agy 2026-12-20)
 
 | Agent | Session found by | End of turn | Interrupt |
 |---|---|---|---|
+| agy 1.6.1 | marker in the first row of `brain/<id>/.system_generated/logs/transcript_full.jsonl` | an answer row without tool calls counts once herdr shows it idle; `ERROR_MESSAGE`, `CANCELED` | esc |
 | Claude Code 2.1.353 | `--session-id` we choose | `turn_duration` row; an answer row counts once herdr shows it idle | esc |
 | Codex 0.177.4 | job marker in the rollout's first user message | `task_complete`, `turn_aborted` | esc |
 | pi 1.10.0 | `--session-id` we choose | `stopReason` other than `toolUse` | esc |
@@ -44,6 +51,7 @@ results, no screen reading, and no CLI output to parse.
 
 - Follow-ups go through `herdr agent prompt`.
 - The marker is `orchmcp job <id> <uuid>`, in the first line of the brief.
+- agy can end its turn while a command still runs in the background, and goes on by itself when that ends. Such an answer doesn't count until the next one, or until nothing was written for 10 minutes. The record shows it: a `RUNNING` row with a task id, then `Task id "…" finished` (agy answers again) or `was canceled` (it doesn't).
 - Herdr shows Hermes idle while it works, so its state never ends a turn there. An interrupted turn that nobody recorded ends after 8 s of idle.
 - A report-file agent that is idle with an unchanged screen for 45 s and no report fails the job.
 - A turn that ended in an error while herdr still shows the agent working is being retried: keep waiting.
@@ -88,7 +96,7 @@ job that is still starting closes its pane.
 ## Install
 
 `herdr plugin install` runs `orchmcp setup` as its build step. Herdr builds every update in a new
-directory and later deletes the old one, so the agents are registered with `~/.local/bin/orchmcp`, a
+directory and later deletes the old one, so agy, Claude Code and Codex are registered with `~/.local/bin/orchmcp`, a
 link that setup moves. Setup adds what is missing and changes nothing else: an existing `orchmcp`
 registration or a file of that name that isn't ours stays as it is.
 
@@ -116,4 +124,5 @@ registration or a file of that name that isn't ours stays as it is.
 - v0.7: no built-in default agent.
 - v0.7.1: for dsh, `model` chooses the profile; machines tell each other which they have. The dsh plugin of v0.3 (dsh-orchmcp) is gone: typed answers and the session log do. Run on a Mac (macOS 27, Python 3.9.6): the unit tests, jobs there with Claude Code, Codex and Hermes, and dsh jobs on a Linux machine with a profile, a question answered by typing, and a follow-up.
 - v0.7.2: `answer_prompt`. Claude Code's folder prompt accepted on Linux, on a Mac, and from the Mac on the Linux machine, and declined on Linux; a command allowed in Claude Code and in Codex.
-- 112 unit tests: `python3 -m unittest tests.test_jobs tests.test_workers tests.test_machines`.
+- v0.7.3 (2026-12-20): agy 1.6.1. As main agent: it delegates, is woken, collects, its digest reaches the worker, one `wait` lasts 3 min 20 s, and a wake-up leaves a permission prompt it shows untouched. As worker: task with a background command, follow-up, question, answer, cancel, continue, a declined command. Planner and reviewer could not edit. Folder prompt declined in a wide and in a narrow pane. Setup registers it in an empty config file, and agy keeps the entry. With it, `answer_prompt` again in Claude Code, whose hint line changes with the option, and in Codex: a command declined in each.
+- 209 unit tests: `python3 -m unittest tests.test_jobs tests.test_workers tests.test_machines`.

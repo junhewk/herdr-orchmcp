@@ -6,10 +6,11 @@ which is where the exact final message, the changed files and the end of a turn 
 - claude    ~/.claude/projects/*/<id>.jsonl, under a session id we choose
 - pi        ~/.pi/agent/sessions/*/*_<id>.jsonl, likewise
 - codex     ~/.codex/sessions/**/rollout-*.jsonl, found by the job's marker in its first prompt
+- agy       ~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript_full.jsonl, found by the marker
 - opencode  ~/.local/share/opencode/opencode.db, found by the marker
 - hermes    ~/.hermes/state.db, found by the marker (herdr shows it idle while it works)
 
-Any other agent herdr can start (agy, cursor, copilot, ...) writes its report to a file instead.
+Any other agent herdr can start (cursor, copilot, ...) writes its report to a file instead.
 dsh-tui has its own ways in: dsh.py.
 """
 
@@ -26,7 +27,7 @@ import time
 from contextlib import closing
 from pathlib import Path
 
-from . import context
+from . import context, prompt
 from .compat import tomllib
 from .dsh import Turn, _json, _touched, profiles
 from .herdr import Herdr, HerdrError
@@ -59,6 +60,10 @@ class StartFailed(RuntimeError):
     pass
 
 
+class NotReady(RuntimeError):
+    """The pane does not show the agent's own input line: whatever was to be typed there is not ours."""
+
+
 class Worker:
     """One kind of agent. `job` is the Manager's record; `state` is herdr's word for the pane, if known."""
 
@@ -70,19 +75,21 @@ class Worker:
     effort_flags: tuple[str, ...] | None = None
     interrupt_keys: tuple[str, ...] = ("esc",)
 
-    def __init__(self, h: Herdr, name: str, spec: dict):
-        self.h, self.name, self.spec = h, name, spec
+    def __init__(self, h: Herdr, name: str, spec: dict, clock=time.time):
+        self.h, self.name, self.spec, self.clock = h, name, spec, clock
         self._cache: dict[tuple, tuple] = {}
 
     # -- start --------------------------------------------------------------------
 
-    def command(self, job: dict) -> list[str]:
-        out = [*(self.spec.get("command") or [self.name]), *(self.spec.get("args") or [])]
+    def command(self, job: dict, spec: dict | None = None) -> list[str]:
+        # an agent of its own name without a command starts the program of its kind, as `installed` looks for it
+        spec = self.spec if spec is None else spec
+        out = [*(spec.get("command") or [spec.get("kind") or self.name]), *(spec.get("args") or [])]
         for what, flags in (("model", self.model_flags), ("effort", self.effort_flags)):
             if job.get(what):
                 out += [f.replace("{}", job[what]) for f in flags or ()]
         if job.get("read_only"):
-            out += self.spec.get("read_only_args") or []
+            out += spec.get("read_only_args") or []
         return out
 
     def supports(self, what: str) -> bool:
@@ -109,6 +116,10 @@ class Worker:
 
     # -- follow -------------------------------------------------------------------
 
+    def state(self, job: dict, state: str | None) -> str | None:
+        """herdr's word for the pane, with the worker's own say added: some prompts herdr does not recognise."""
+        return state
+
     def find(self, job: dict, state: str | None) -> dict | None:
         """{"session", "record"} once the worker's session exists."""
         raise NotImplementedError
@@ -129,8 +140,22 @@ class Worker:
 
     # -- input --------------------------------------------------------------------
 
-    def send(self, job: dict, text: str) -> None:
+    def takes_text(self, job: dict) -> bool:
+        """Whether text may be typed into the pane now. Never into a prompt that waits for the user's answer: only
+        the user may press Enter on one."""
+        return True
+
+    def type(self, job: dict, text: str) -> None:
+        """Every text typed into a pane goes through here. The check and the typing are one act: work done between
+        them changes the screen — a prompt may have come up in it — so the text is typed only when the pane shows
+        the input line right now."""
+        if not self.takes_text(job):
+            raise NotReady(f"the pane of {job.get('id')} does not show the input line; "
+                           "it may be at a prompt that is the user's to answer")
         self.h.prompt(job["pane"], text)
+
+    def send(self, job: dict, text: str) -> None:
+        self.type(job, text)
 
     def interrupt(self, job: dict) -> None:
         for i, key in enumerate(self.interrupt_keys):
@@ -143,7 +168,7 @@ class Worker:
 
     def home(self, env: str, default: str) -> Path:
         """The agent's data folder: `data_dir` in its settings, its own variable, or its default."""
-        return Path(self.spec.get("data_dir") or os.environ.get(env) or Path.home() / default).expanduser()
+        return Path(self.spec.get("data_dir") or (os.environ.get(env) if env else None) or Path.home() / default).expanduser()
 
 
 class Claude(Worker):
@@ -265,6 +290,224 @@ class Codex(Worker):
         return f.out
 
 
+class _AgyWays:
+    """agy's safeguards, shared by Agy and by a Reporter of kind "agy": the deny rules of a read-only job, the
+    screen looked at for a prompt herdr does not call blocked, and whether text may be typed into the pane now."""
+
+    def agy_command(self, job):
+        """The read-only job's command with the merged settings in a 0600 file of its own, any other job's command
+        as it is. `--mode plan` does not stop agy from editing (tested); a deny rule does, for this session only. The
+        merged settings never go on the command line nor into the job's state: the user's own ones may name a model
+        gateway, and the saved rules may hold secrets too. Rules never get lost: deny and ask are the saved ones
+        plus the ones the user gave, deny also write_file(*); for everything else the later one wins. The user's
+        own `--settings` are taken out of copies of the spec's lists, never searched for in a finished command, so
+        one inside the user's own `command` cannot be mistaken for one of ours, and a model or effort value that
+        looks like one stays what it is."""
+        if not job.get("read_only"):
+            return Worker.command(self, job)
+        cleaned, given = self._clean_agy_spec()
+        out = Worker.command(self, job, cleaned)
+        saved = _agy_json(str(self.home("", ".gemini/antigravity-cli") / "settings.json"))
+        objs = [_agy_obj(value, job) for value in given]
+        merged = {}
+        for o in objs:
+            merged.update(o)  # the later one wins for everything but the permissions
+        merged.pop("permissions", None)
+        perms, deny, ask = {}, None, None
+        for source in (saved, *objs):
+            p = _agy_perms(source.get("permissions"))
+            deny, ask = _agy_rules(deny, p.get("deny")), _agy_rules(ask, p.get("ask"))
+            for key, value in p.items():
+                if key not in ("deny", "ask"):
+                    perms[key] = value  # the later one wins
+        perms["deny"] = _agy_rules(deny, ["write_file(*)"])
+        if ask:
+            perms["ask"] = ask
+        settings = json.dumps({**merged, "permissions": perms})
+        if not job.get("brief"):
+            raise StartFailed(f"agy read-only jobs keep their settings file next to the brief; "
+                              f"job {job.get('id')} has none")
+        p = Path(job["brief"]).with_suffix(".settings.json")
+        p.unlink(missing_ok=True)  # an old file of that name from an earlier start: O_EXCL would refuse it
+        try:
+            fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)  # 0600 from the start, it is never changed
+        except OSError as e:
+            raise StartFailed(f"agy --settings: cannot create {p}: {e}") from None
+        with os.fdopen(fd, "w") as f:
+            f.write(settings)
+        return out + ["--settings", str(p)]
+
+    def _clean_agy_spec(self):
+        """A copy of the spec with every `--settings` taken out of `command` (past its executable), `args` and
+        `read_only_args`, in that order, and the values they held, in that order."""
+        cleaned = dict(self.spec)
+        given = []
+        for key in ("command", "args", "read_only_args"):
+            values = self.spec.get(key) or []
+            if key == "command":
+                exe, values = values[:1] or [self.spec.get("kind") or self.name], values[1:]
+            else:
+                exe = []
+            keep, i = [], 0
+            while i < len(values):
+                if values[i] == "--settings":
+                    if i + 1 >= len(values):
+                        raise StartFailed("agy --settings without a value")
+                    given.append(values[i + 1])
+                    i += 2
+                elif values[i].startswith("--settings="):
+                    given.append(values[i][len("--settings="):])
+                    i += 1
+                else:
+                    keep.append(values[i])
+                    i += 1
+            cleaned[key] = exe + keep
+        return cleaned, given
+
+    def agy_state(self, job, state):
+        # herdr's own rules miss agy's prompts when the text is wrapped, and call the pane idle; a menu on the
+        # screen is a prompt that waits for the user.
+        if state not in ("idle", "done", "unknown"):
+            return state
+        try:
+            screen = self.h.read(job["pane"])
+        except (HerdrError, OSError):
+            return state  # a screen we cannot read
+        return "blocked" if prompt.waiting(screen) else state
+
+    def agy_takes_text(self, job):
+        """Text may be typed only on agy's own prompt line; a menu, a trust prompt or an unreadable pane: no."""
+        try:
+            return prompt.ready(self.h.read(job["pane"]))
+        except (HerdrError, OSError):
+            return False
+
+    def agy_closed(self, job):
+        """The merged settings file of a read-only job, if command wrote one."""
+        if job.get("brief"):
+            Path(job["brief"]).with_suffix(".settings.json").unlink(missing_ok=True)
+
+
+class Agy(_AgyWays, Worker):
+    """Antigravity CLI. It can end its turn while a command still runs in the background, and go on by itself
+    when the command finishes; until it has answered that, its job is not over."""
+
+    prompt_flag = "--prompt-interactive"
+    model_flags = ("--model", "{}")
+    effort_flags = ("--effort", "{}")
+    BACKGROUND_S = 600  # a background command left running (a dev server) must not hold the job for longer
+
+    def __init__(self, h, name, spec, clock=time.time):
+        super().__init__(h, name, spec, clock)
+        self._bg: dict[str, tuple] = {}  # session -> (a background task is open or unanswered, when `read` saw it)
+
+    def command(self, job):
+        return self.agy_command(job)
+
+    def find(self, job, state):
+        """Our conversation, by the job's marker in the first row of its transcript."""
+        fresh = []
+        for p in self.home("", ".gemini/antigravity-cli").glob("brain/*/.system_generated/logs/transcript_full.jsonl"):
+            try:
+                mtime = p.stat().st_mtime
+            except OSError:
+                continue
+            if mtime >= job["started"] - 5:  # not a conversation older than the job
+                fresh.append((mtime, p))
+        for _, p in sorted(fresh, reverse=True)[:40]:
+            try:
+                with p.open(errors="replace") as fh:
+                    row = json.loads(fh.readline())
+            except (OSError, ValueError):
+                continue  # a half-written line, or nothing parseable there yet
+            if not isinstance(row, dict):  # valid JSON, but not a row we know
+                continue
+            if (row.get("type"), row.get("source")) != ("USER_INPUT", "USER_EXPLICIT"):
+                continue
+            if context.agy_request(row.get("content") or "").startswith(f"[{marker(job)}"):
+                return {"session": p.parent.parent.parent.name, "record": str(p)}
+        return None
+
+    def read(self, job, record):
+        f, calls = Fold(), []  # agy gives its tool calls no id: (step, call) stands in until the result comes
+        running, since = set(), False  # background commands: still running, or finished with agy not yet answering
+        for row in _rows(record):
+            typ, source, status = row.get("type"), row.get("source"), row.get("status")
+            content = row.get("content") or ""
+            if typ == "USER_INPUT" and source == "USER_EXPLICIT":
+                if (running or since) and f.cur and f.cur.reason == "answered":
+                    f.cur.ended, f.cur.reason = False, None  # the user typed on while the command was open: that interim answer is not the end
+                f.begin(context.agy_request(content))
+                calls.clear()
+                running, since = set(), False  # a new turn: a command left over from an earlier one must not hold it
+            elif typ == "PLANNER_RESPONSE":
+                f.say(content, row.get("model"))
+                calls.clear()
+                for i, c in enumerate(row.get("tool_calls") or []):
+                    name, args = str(c.get("name") or ""), c.get("args") or {}
+                    cid = (row.get("step_index"), i)
+                    calls.append(cid)
+                    f.call(name, args, args.get("Path") if name in ("edit_file", "write_file") else None, cid)
+                if content.strip():
+                    since = False  # agy answered what the background command finished with
+                if status == "CANCELED":
+                    f.end("interrupted")
+                elif not row.get("tool_calls"):
+                    f.end("answered")
+            elif typ == "ERROR_MESSAGE":
+                f.say(row.get("error") or content)
+                f.end("error")
+            elif source == "MODEL" and typ != "PLANNER_RESPONSE":  # a tool call's result, in the order of the calls
+                if calls:
+                    cid = calls.pop(0)
+                    if status in ("ERROR", "CANCELED"):
+                        f.failed(cid)  # that edit did not happen after all
+                        if status == "CANCELED":
+                            f.end("interrupted")
+                if status == "RUNNING" and (m := _TASK_ID.search(content)):
+                    running.add(m.group(1))
+                err = row.get("error") or ""
+                if status == "ERROR" and "user denied permission" in err:  # the user said no to this command
+                    what = _DENIED.search(err)  # a deny rule does not say this: there agy goes on
+                    f.say(f"The user declined this: {what.group(1).strip()}" if what else "The user declined this.")
+                    f.end("interrupted")  # agy ends its turn on the spot; nothing follows in the transcript
+            elif typ == "SYSTEM_MESSAGE":
+                for task, verb in _TASK_DONE.findall(content):  # one row can hold several task results
+                    running.discard(task)
+                    if verb == "finished":
+                        since = True  # agy will answer it again; until then the turn is not over
+        self._bg[job["session"]] = (bool(running) or since, self.clock())
+        return f.out
+
+    def turns(self, job, state=None):
+        # While herdr shows agy done, a background command may still be running; the turn is over only once agy
+        # has answered it (or nothing has happened for BACKGROUND_S).
+        ts = super().turns(job, state)
+        if not ts:
+            return ts
+        n = max(ts)
+        if ts[n].reason == "answered" and (state == "working" or self._bg_wait(job)):
+            return {**ts, n: Turn(**{**ts[n].__dict__, "ended": False, "reason": None})}
+        return ts
+
+    def state(self, job, state):
+        return self.agy_state(job, state)
+
+    def takes_text(self, job):
+        return self.agy_takes_text(job)
+
+    def closed(self, job, last):
+        self.agy_closed(job)
+
+    def _bg_wait(self, job):
+        open_bg, seen = self._bg.get(job["session"]) or (False, 0.0)
+        return open_bg and self.clock() - seen < self.BACKGROUND_S  # `seen`: when `read` last saw the transcript change
+
+    def report_note(self, job):
+        return ["- Don't end your turn while a command you started is still running in the background: wait for it, or stop it.",
+                "- orchmcp's own tools are switched off in this session: do the work yourself, don't delegate it."]
+
+
 class Pi(Worker):
     model_flags = ("--model", "{}")
     effort_flags = ("--thinking", "{}")
@@ -382,21 +625,25 @@ class Hermes(Worker):
         return f.out
 
 
-class Reporter(Worker):
+class Reporter(_AgyWays, Worker):
     """Any other agent herdr can start. Its report comes back through a file; changed files are not known."""
 
     NO_REPORT_S = 45  # idle without a report and nothing moving on its screen for this long: something went wrong
     START_TRIES = 4
 
     def __init__(self, h, name, spec, kind: str, clock=time.time):
-        super().__init__(h, name, spec)
-        self.kind, self.clock = kind, clock
+        super().__init__(h, name, spec, clock)
+        self.kind = kind
         self._starting: dict[str, object] = {}
         if kind == "agy":
             self.model_flags, self.effort_flags = ("--model", "{}"), ("--effort", "{}")
 
     def command(self, job):
-        return super().command(job)[len(self.spec.get("command") or [self.name]):]  # herdr knows the executable
+        if self.kind != "agy":
+            return super().command(job)[len(self.spec.get("command") or [self.name]):]  # herdr knows the executable
+        if job.get("read_only"):
+            return self.agy_command(job)[len(self._clean_agy_spec()[0]["command"]):]
+        return super().command(job)[len(self.spec.get("command") or [self.name]):]
 
     def start(self, job, command, brief, inline):
         job["reports"] = {"turn": 1, "done": [], "prompted": False, "quiet": None, "brief": str(brief), "args": command, "tries": 0}
@@ -405,9 +652,12 @@ class Reporter(Worker):
         r = job["reports"]
         p = self._starting.get(job["id"])
         if state in ("idle", "done") and (p is None or p.poll() is not None):  # herdr is done making sure it is ready
+            try:
+                self.type(job, self.pointer(job, Path(r["brief"])))
+            except NotReady:  # a prompt on the screen waits for the user; try again at the next tick
+                return None
             self._starting.pop(job["id"], None)
             r.update(prompted=True, quiet=None)
-            self.h.prompt(job["pane"], self.pointer(job, Path(r["brief"])))
             return {"session": job["uid"], "record": None}
         if state is None and (p is None or p.poll() is not None):  # the new pane's shell may not be ready at first
             if r["tries"] >= self.START_TRIES:
@@ -427,16 +677,27 @@ class Reporter(Worker):
         p.parent.mkdir(parents=True, exist_ok=True)
         if root := context.git_root(job["cwd"]):
             context.exclude_from_git(root)
+        if self.kind == "agy" and job.get("read_only"):  # the deny rules switch the edit tools off
+            return [f"- Write that final message to the file {p} with a shell command as the very last thing you do:"
+                    " the edit tools are off in this session, so they cannot write it. That file is how the requester"
+                    " gets it; writing it is always allowed, and it tells the requester that you are finished."]
         return [f"- Write that final message to the file {p} as the very last thing you do. That file is how the requester"
                 " gets it; writing it is always allowed, and it tells the requester that you are finished."]
 
     def send(self, job, text):
         r = job["reports"]
+        note = self._note(job, r["turn"] + 1)[0][2:]  # the note touches files and git: built before anything is changed
+        self.type(job, text + "\n\n" + note)  # a refusal here leaves the job's reports and the old report alone
         if r["turn"] not in [d[0] for d in r["done"]]:  # cancelled; a late report must not count for the next turn
             r["done"].append([r["turn"], "", "interrupted"])
             self.path(job, r["turn"]).unlink(missing_ok=True)
-        self.h.prompt(job["pane"], text + "\n\n" + self._note(job, r["turn"] + 1)[0][2:])
         r.update(turn=r["turn"] + 1, quiet=None)
+
+    def state(self, job, state):
+        return self.agy_state(job, state) if self.kind == "agy" else state
+
+    def takes_text(self, job):
+        return self.agy_takes_text(job) if self.kind == "agy" else True
 
     def turns(self, job, state=None):
         r = job["reports"]
@@ -462,6 +723,8 @@ class Reporter(Worker):
         return out
 
     def closed(self, job, last):
+        if self.kind == "agy":
+            self.agy_closed(job)  # the merged settings file of a read-only job, if command wrote one
         d = self.path(job, 0).parent
         for p in d.glob(f"{job['uid'][:8]}-*.md"):
             p.unlink(missing_ok=True)
@@ -472,13 +735,13 @@ class Reporter(Worker):
                 break
 
 
-KINDS = {"claude": Claude, "codex": Codex, "pi": Pi, "opencode": OpenCode, "hermes": Hermes}
+KINDS = {"claude": Claude, "codex": Codex, "agy": Agy, "pi": Pi, "opencode": OpenCode, "hermes": Hermes}
 
 
 def make(h: Herdr, name: str, spec: dict, clock=time.time) -> Worker | None:
     kind = spec.get("kind") or name
     if kind in KINDS and spec.get("record", True):
-        return KINDS[kind](h, name, spec)
+        return KINDS[kind](h, name, spec, clock)
     return Reporter(h, name, spec, kind, clock) if kind in HERDR_KINDS else None
 
 
@@ -534,7 +797,8 @@ class Fold:
             return
         self.cur.ended, self.cur.reason = False, None
         self.cur.tool_calls += 1
-        what = next((str(args[k]) for k in ("description", "file_path", "filePath", "path", "command", "pattern", "url") if args.get(k)), "")
+        what = next((str(args[k]) for k in ("description", "file_path", "filePath", "path", "Path", "command", "CommandLine",
+                                             "pattern", "url", "toolSummary") if args.get(k)), "")
         self.cur.calls.append(f"{name}: {what.splitlines()[0][:100]}" if what.strip() else name)
         for f in [files] if isinstance(files, str) else files or []:
             if f and f not in self.cur.files:
@@ -566,6 +830,70 @@ def _rows(path: str) -> list[dict]:
     except OSError:
         pass
     return out
+
+
+_TASK_ID = re.compile(r"task id: (\S+)")  # agy's background commands
+_TASK_DONE = re.compile(r'Task id "([^"]+)" (finished|was canceled)')
+_DENIED = re.compile(r"user denied permission to run command:\n(.+)")  # what the user said no to
+
+
+def _agy_perms(value) -> dict:
+    """The permissions of a settings object; of the wrong type: none."""
+    return value if isinstance(value, dict) else {}
+
+
+def _agy_rules(*lists) -> list:
+    """The rules of several lists, in the order given, without duplicates."""
+    out = []
+    for rules in lists:
+        for rule in rules if isinstance(rules, (list, tuple)) else []:
+            if rule not in out:
+                out.append(rule)
+    return out
+
+
+def _agy_obj(value: str, job: dict) -> dict:
+    """The user's own `--settings` value as a dict: JSON itself, or the file it names — a relative path is relative
+    to the job's folder, where agy runs, and "~" is expanded. Broken, unreadable or not a JSON object: StartFailed;
+    never go on without the user's settings."""
+    if value.lstrip().startswith("{"):
+        try:
+            v = json.loads(value)
+        except ValueError as e:
+            raise StartFailed(f"agy --settings: broken JSON: {e}") from None
+    else:
+        p = Path(value).expanduser()
+        if not p.is_absolute():
+            p = Path(job["cwd"]) / p
+        try:
+            v = json.loads(p.read_text())
+        except OSError as e:
+            raise StartFailed(f"agy --settings: cannot read {p}: {e}") from None
+        except ValueError as e:
+            raise StartFailed(f"agy --settings: {p} is broken JSON: {e}") from None
+    if not isinstance(v, dict):
+        raise StartFailed(f"agy --settings: not a JSON object: {value[:60]}")
+    return v
+
+
+def _agy_json(value: str) -> dict:
+    """The saved settings.json: a missing or empty file means no rules. A file that exists and cannot be read, or
+    is not a JSON object: StartFailed — the user's deny rules would otherwise be lost silently."""
+    try:
+        text = Path(value).read_text()
+    except FileNotFoundError:
+        return {}
+    except OSError as e:
+        raise StartFailed(f"agy settings {value}: cannot read it: {e}") from None
+    if not text.strip():
+        return {}
+    try:
+        v = json.loads(text)
+    except ValueError as e:
+        raise StartFailed(f"agy settings {value}: broken JSON: {e}") from None
+    if not isinstance(v, dict):
+        raise StartFailed(f"agy settings {value}: not a JSON object")
+    return v
 
 
 def _query(db, sql: str, args: tuple) -> list[tuple]:
