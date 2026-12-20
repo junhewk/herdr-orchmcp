@@ -2,6 +2,8 @@
 
 [worker]
 agent = ""                # who takes a job that names no agent, e.g. "codex"; empty: your main agent picks one each time
+lean = true               # ask for targeted reads and checks, and short reports
+max_reuses = 3            # how many times a collected worker can take another job through `reuse`
 max_live = 4              # worker panes open at once; more delegates queue
 per_tab = 4               # panes per `orchmcp` tab (2x2), then another tab
 start_timeout_s = 90      # fail a job whose session hasn't appeared by then
@@ -18,7 +20,7 @@ start_timeout_s = 90      # fail a job whose session hasn't appeared by then
 # model = "glimmer"       # for dsh: a profile that opens dsh-tui (`dsh --profile glimmer`)
 
 # [roles.reviewer]        # worker, planner, reviewer, or a role of your own
-# agent = "codex"         # also: model, effort, read_only, share_conversation, instructions
+# agent = "codex"         # also: model, effort, read_only, share_conversation, result_chars, instructions
 
 # [roles.tester]          # a role can have a home: its jobs go to that machine unless the call says machine = "here"
 # machine = "workbox"
@@ -27,13 +29,13 @@ start_timeout_s = 90      # fail a job whose session hasn't appeared by then
 # ssh = "me@workbox.lan"
 
 [context]
-share_conversation = true # give workers a digest of the requester's recent conversation
-conversation_chars = 6000
-diff_chars = 20000        # cap on `git diff` copied into a brief
-dependency_chars = 8000   # cap on each `after` job's report copied into a brief
+share_conversation = false # opt in to a digest of the requester's recent conversation
+conversation_chars = 1500
+diff_chars = 4000         # cap on the patch copied into a brief
+dependency_chars = 2000   # cap on each `after` job's report copied into a brief
 
 [result]
-chars = 4000              # cap on the final message `wait` returns; `result` has the rest
+chars = 1200              # cap on the final message `wait` returns. `result` has the rest
 
 [wake]
 enabled = true            # prompt the requester's pane when results are ready and nobody is waiting

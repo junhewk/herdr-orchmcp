@@ -13,7 +13,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from orchmcp import __version__, context, dsh, mcp, setup, workers  # noqa: E402
+from orchmcp import __version__, cli, context, dsh, mcp, setup, workers  # noqa: E402
 from orchmcp.compat import tomllib  # noqa: E402
 from orchmcp.config import load_config  # noqa: E402
 from orchmcp.herdr import HerdrError  # noqa: E402
@@ -128,7 +128,7 @@ class FakeAdapter:
         self.h.keys(pane, "esc")
 
 
-def turn(n, prompt="task", final=None, files=(), question=None, ended=True, reason="completed"):
+def turn(n, prompt="task", final=None, files=(), question=None, ended=True, reason="completed", *, usage=None):
     ev = [{"type": "turn/start", "data": {"turn": n}},
           {"type": "user/message", "data": {"content": [{"type": "text", "text": prompt}], "source": {"kind": "user"}}}]
     for f in files:
@@ -138,9 +138,13 @@ def turn(n, prompt="task", final=None, files=(), question=None, ended=True, reas
         ev.append({"type": "tool/call", "data": {"turn": n, "callId": f"q{n}", "name": "ask_user_question",
                                                   "arguments": json.dumps({"questions": question})}})
     if final:
-        ev.append({"type": "assistant/message", "data": {"turn": n, "message": {
+        message = {
             "content": [{"type": "reasoning", "text": "hmm"}, {"type": "text", "text": final}],
-            "source": {"kind": "model", "model": "qwen4-35b-a3b"}}}})
+            "source": {"kind": "model", "model": "qwen4-35b-a3b"},
+        }
+        if usage is not None:
+            message["usage"] = usage
+        ev.append({"type": "assistant/message", "data": {"turn": n, "message": message}})
     if ended:
         ev.append({"type": "turn/end", "data": {"turn": n, "reason": {"kind": reason}}})
     return ev
@@ -149,6 +153,12 @@ def turn(n, prompt="task", final=None, files=(), question=None, ended=True, reas
 def result(call_id, payload):
     return {"type": "tool/result", "data": {"message": {"toolCallId": call_id,
                                                        "content": [{"type": "text", "text": json.dumps(payload)}]}}}
+
+
+def write_agy_transcript(brain: Path, sid: str, *rows: dict):
+    path = brain / sid / ".system_generated" / "logs" / "transcript_full.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
 
 
 QUESTION = [{"id": "q", "question": "Use an f-string?", "multi_select": False,
@@ -241,6 +251,76 @@ class JobFlow(Base):
         r = self.m.wait(timeout_s=0)
         self.assertEqual(r["ready"], [])
         self.assertEqual(r["pending"][0]["status"], "starting")
+
+    def test_wait_mcp_and_cli_report_job_tokens_and_session_total(self):
+        first, first_pane = self.run_job(task="First task")
+        second, second_pane = self.run_job(task="Second task")
+        legacy, legacy_pane = self.run_job(task="No usage available")
+        s1, s2, s3 = (self.a.boot(pane) for pane in (first_pane, second_pane, legacy_pane))
+        self.m.tick()
+        self.a.log[s1] += turn(1, final="Interim result",
+                               usage={"input_tokens": 350, "cached_tokens": 80, "output_tokens": 40})
+        self.a.log[s1] += turn(2, final="First result",
+                               usage={"input_tokens": 550, "cached_tokens": 120, "output_tokens": 60})
+        self.a.log[s2] += turn(1, final="Second result",
+                               usage={"input_tokens": 525, "cached_tokens": 110, "output_tokens": 75})
+        self.a.log[s3] += turn(1, final="Legacy result")
+        self.m.tick()
+
+        ready = {v["id"]: v for v in self.m.wait(all_=True, timeout_s=0)["ready"]}
+        self.assertEqual(ready[first]["tokens"], {"input": 900, "cached": 200, "output": 100, "total": 1000})
+        self.assertEqual(ready[second]["tokens"], {"input": 525, "cached": 110, "output": 75, "total": 600})
+        self.assertNotIn("tokens", ready[legacy])
+        self.assertIn("1.0k tok", mcp.fmt_job(ready[first]))
+        self.assertIn("600 tok", mcp.fmt_job(ready[second]))
+        self.assertNotIn(" tok", mcp.fmt_job(ready[legacy]))
+
+        with mock.patch.object(cli, "STATE_DIR", self.m.state_dir):
+            output = cli.render(cli.load_sessions()).splitlines()
+        for jid, suffix in ((first, "First result  1k tok"), (second, "Second result  600 tok"), (legacy, "Legacy result")):
+            row = next(line for line in output if line.startswith(f"  {jid} "))
+            self.assertTrue(row.endswith(suffix), row)
+        self.assertIn("  total: 1.6k tok (cached: 310)", output)
+
+    def test_wait_close_collects_all_reports_and_only_closes_finished_panes(self):
+        self.cfg["worker"]["max_live"] = 5
+        self.cfg["agents"]["codex"]["data_dir"] = str(self.dir / "codex")
+        outcomes = (
+            ("done", turn(1, final="Complete")),
+            ("failed", turn(1, final="FAILED: Tool unavailable")),
+            ("cancelled", turn(1, final="Partial work", reason="interrupted")),
+            ("question", turn(1, question=QUESTION, ended=False)),
+        )
+        jobs = {}
+        for state, events in outcomes:
+            jid, pane = self.run_job(task=f"Task for {state}")
+            jobs[state] = (jid, pane)
+            sid = self.a.boot(pane)
+            self.m.tick()
+            if state == "cancelled":
+                self.m.cancel(jid)
+            self.a.log[sid] += events
+        jid, pane = self.run_job(task="Requires approval", agent="codex")
+        jobs["blocked"] = (jid, pane)
+        self.h.agent_state[pane] = {"pane_id": pane, "agent": "codex", "agent_status": "blocked"}
+        self.h.screen = AGY_MENU
+        self.m.tick()
+        self.clock.t += 4
+        self.m.tick()
+
+        with mock.patch.object(self.m.changed, "wait", side_effect=AssertionError("all reports should be ready")):
+            text = mcp.call_tool(self.m, "wait", {"all": True, "close": True})
+        for state, (jid, pane) in jobs.items():
+            with self.subTest(state=state):
+                self.assertIn(f"{jid} {state}", text)
+                if state in ("done", "failed", "cancelled"):
+                    self.assertEqual(self.m.jobs[jid]["status"], "closed")
+                    self.assertIsNone(self.h.pane(pane))
+                else:
+                    self.assertEqual(self.m.jobs[jid]["status"], state)
+                    self.assertIsNotNone(self.h.pane(pane))
+        self.assertCountEqual([c for c in self.h.calls if c[0] == "close"],
+                              [("close", jobs[state][1]) for state in ("done", "failed", "cancelled")])
 
     def test_after_hands_dependency_report_to_next_worker(self):
         j1, p1 = self.run_job(task="Write the parser")
@@ -469,6 +549,119 @@ class JobFlow(Base):
         m2.tick()
         self.assertEqual(m2.wait(timeout_s=0)["ready"][0]["final"], "after restart")
         self.assertEqual(m2.delegate("next")["id"], "w2")
+
+
+class Reuse(Base):
+    def finish(self, jid, pane, collect=True):
+        sid = self.a.sessions.get(pane)
+        if sid is None:
+            sid = self.a.boot(pane)
+            self.m.tick()
+        job = self.m.jobs[jid]
+        self.a.log[sid] += turn(job["target"], final="Prior result")
+        self.h.agent_state[pane]["agent_status"] = "idle"
+        self.m.tick()
+        self.assertEqual(job["status"], "done")
+        if collect:
+            self.assertEqual(self.m.wait([jid], timeout_s=0)["ready"][0]["status"], "done")
+        return sid
+
+    def test_all_reuse_forms_keep_the_pane_and_send_a_compact_delta(self):
+        jid, pane = self.run_job(task="Original task", context_notes="Earlier notes. " * 100)
+        sid = self.finish(jid, pane)
+        job = self.m.jobs[jid]
+        original = Path(job["brief"]).read_text()
+        for n, reuse in enumerate(("auto", True, "w1"), start=1):
+            with self.subTest(reuse=reuse), mock.patch.object(context, "diff", return_value="+new doc") as diff:
+                task = f"Update the docs ({n})"
+                text = mcp.call_tool(self.m, "delegate", {"task": task, "reuse": reuse, "context": "Use short examples",
+                                                         "files": ["greet.py:1-2"], "diff": "HEAD"})
+                self.assertIn(f"{jid} working (reused)", text)
+                self.assertEqual(list(self.m.jobs), [jid])
+                self.assertEqual((job["pane"], job["session"], job["reuses"], job["target"], job["task"]),
+                                 (pane, sid, n, n + 1, task))
+                self.assertEqual(len(self.a.injected), n)
+                socket, delta = self.a.injected[-1]
+                self.assertEqual(socket, f"/sock/{sid}")
+                self.assertTrue(delta.startswith(f"## Task\n{task}\n"))
+                for section in ("## Context\nUse short examples", "## Files\n- greet.py:1-2", "## Diff", "+new doc"):
+                    self.assertIn(section, delta)
+                for original_text in ("Original task", "Earlier notes.", "## Rules", "Prior result"):
+                    self.assertNotIn(original_text, delta)
+                self.assertLess(len(delta), len(original) // 2)
+                diff.assert_called_once_with(str(self.cwd), "HEAD", self.cfg["context"]["diff_chars"])
+                self.finish(jid, pane)
+        self.assertEqual(Path(job["brief"]).read_text(), original)
+        self.assertEqual([c[1] for c in self.h.calls if c[0] == "run"], [pane])
+
+    def test_max_reuses_limits_both_automatic_and_explicit_reuse(self):
+        self.cfg["worker"]["max_reuses"] = 1
+        jid, pane = self.run_job()
+        self.finish(jid, pane)
+        self.assertEqual(self.m.delegate("One more task", reuse=True)["id"], jid)
+        self.finish(jid, pane)
+        with self.assertRaisesRegex(JobError, f"{jid} is not an eligible worker to reuse"):
+            self.m.delegate("Explicitly over the limit", reuse=jid)
+        fresh = self.m.delegate("Automatically over the limit", reuse="auto")
+        self.assertNotEqual(fresh["id"], jid)
+        self.assertNotEqual(fresh["pane"], pane)
+        self.assertEqual(self.m.jobs[jid]["reuses"], 1)
+        self.assertEqual(self.m.jobs[fresh["id"]]["reuses"], 0)
+
+    def test_automatic_reuse_chooses_a_collected_worker_over_busier_panes(self):
+        idle, idle_pane = self.run_job()
+        self.finish(idle, idle_pane)
+        busy, busy_pane = self.run_job()
+        self.a.boot(busy_pane)
+        self.m.tick()
+        uncollected, uncollected_pane = self.run_job()
+        self.finish(uncollected, uncollected_pane, collect=False)
+        removed, removed_pane = self.run_job()
+        self.finish(removed, removed_pane)
+        self.h.close(removed_pane)
+        for handle in (busy, uncollected, removed):
+            with self.subTest(handle=handle), self.assertRaisesRegex(JobError, f"{handle} is not an eligible worker to reuse"):
+                self.m.delegate("Explicit ineligible pane", reuse=handle)
+        self.assertEqual(self.m.delegate("Find the idle pane", reuse=True)["pane"], idle_pane)
+
+    def test_reviewers_are_never_reused(self):
+        jid, pane = self.run_job(role="reviewer")
+        self.finish(jid, pane)
+        with self.assertRaisesRegex(JobError, "reuse requires a non-reviewer job"):
+            self.m.delegate("Review again", role="reviewer", reuse=jid)
+        fresh = self.m.delegate("Review again", role="reviewer", reuse=True)
+        self.assertNotEqual(fresh["id"], jid)
+        self.assertEqual(self.a.injected, [])
+
+    def test_isolated_tasks_and_workers_are_not_reused(self):
+        jid, pane = self.run_job()
+        self.finish(jid, pane)
+        worktree = self.dir / "worktree"
+        worktree.mkdir()
+        with self.assertRaisesRegex(JobError, "reuse requires a non-reviewer job without isolate or after"):
+            self.m.delegate("Isolate explicitly", isolate=True, reuse=jid)
+        with mock.patch.object(context, "make_worktree", return_value=(str(worktree), "orchmcp/isolated")):
+            fresh = self.m.delegate("Isolate automatically", isolate=True, reuse="auto")
+        self.assertNotEqual(fresh["id"], jid)
+        self.finish(fresh["id"], fresh["pane"])
+        with self.assertRaisesRegex(JobError, "is not an eligible worker to reuse"):
+            self.m.delegate("Work in the old worktree", cwd=str(worktree), reuse=fresh["id"])
+        self.assertEqual(self.a.injected, [])
+
+    def test_after_starts_a_new_job_and_protects_its_upstream_worker(self):
+        jid, pane = self.run_job()
+        self.finish(jid, pane)
+        prerequisite, _ = self.run_job()
+        with self.assertRaisesRegex(JobError, "reuse requires a non-reviewer job without isolate or after"):
+            self.m.delegate("Wait for prerequisite", after=[prerequisite], reuse=jid)
+        dependent = self.m.delegate("Needs both results", after=[prerequisite, jid], reuse=True)
+        self.assertEqual((dependent["status"], dependent["after"]), ("queued", [prerequisite, jid]))
+        self.assertNotEqual(dependent["id"], jid)
+        with self.assertRaisesRegex(JobError, f"{jid} is not an eligible worker to reuse"):
+            self.m.delegate("Do not overwrite the prerequisite report", reuse=jid)
+        fresh = self.m.delegate("Independent task", reuse="auto")
+        self.assertNotEqual(fresh["id"], jid)
+        self.assertEqual(self.a.injected, [])
 
 
 class AgyMain(Base):
@@ -735,6 +928,8 @@ class Setup(unittest.TestCase):
         self.link = self.home / ".local/bin/orchmcp"
         self.codex = self.home / ".codex/config.toml"
         self.agy_path = self.home / ".gemini/config/mcp_config.json"
+        self.agy_skill = self.home / ".gemini/config/skills/orchmcp/SKILL.md"
+        self.agy_settings = self.home / ".gemini/antigravity-cli/settings.json"
         p = mock.patch.dict(os.environ, {"HOME": str(self.home), "PATH": str(self.bin)})
         p.start()
         self.addCleanup(p.stop)
@@ -783,6 +978,73 @@ class Setup(unittest.TestCase):
         self.agy_path.parent.mkdir(parents=True, exist_ok=True)
         self.agy_path.write_text(json.dumps(data, indent=2) + "\n")
         return self.agy_path.read_text()
+
+    def test_register_agy_installs_and_updates_the_managed_skill(self):
+        self.tool("agy")
+        self.assertIn("skill installed", setup.register_agy(self.link))
+        installed = self.agy_skill.read_text()
+        self.assertIn("name: orchmcp", installed.splitlines())
+        self.assertIn(setup.AGY_SKILL_MARKER, installed.splitlines())
+        self.assertIn("wait=True, auto_close=True", installed)
+        self.agy_skill.write_text(f"{setup.AGY_SKILL_MARKER}\nOld instructions\n")
+        self.assertIn("skill updated", setup.register_agy(self.link))
+        self.assertEqual(self.agy_skill.read_text(), installed)
+        self.assertIn("skill up to date", setup.register_agy(self.link))
+
+    def test_register_agy_preserves_a_custom_skill(self):
+        self.tool("agy")
+        custom = b"---\nname: orchmcp\n---\nCustom instructions.\n"
+        self.agy_skill.parent.mkdir(parents=True)
+        self.agy_skill.write_bytes(custom)
+        self.assertIn("skill kept (custom)", setup.register_agy(self.link))
+        self.assertEqual(self.agy_skill.read_bytes(), custom)
+        self.assertTrue(self.agy_settings.is_file())
+
+    def test_register_agy_merges_permissions_without_duplicates(self):
+        self.tool("agy")
+        self.agy_settings.parent.mkdir(parents=True)
+        saved = {"theme": "dark", "permissions": {"allow": ["read_file(*)"], "ask": ["run_command(*)"],
+                                                  "deny": ["write_file(*)"]}}
+        self.agy_settings.write_text(json.dumps(saved))
+        self.assertIn("permissions updated", setup.register_agy(self.link))
+        after = self.agy_settings.read_text()
+        self.assertEqual(json.loads(after), {"theme": "dark", "permissions": {
+            "allow": ["read_file(*)", "mcp(orchmcp/*)"],
+            "ask": ["run_command(*)", "mcp(orchmcp/answer_prompt)"],
+            "deny": ["write_file(*)"],
+        }})
+        self.assertIn("permissions up to date", setup.register_agy(self.link))
+        self.assertEqual(self.agy_settings.read_text(), after)
+
+    def test_register_agy_respects_existing_orchmcp_denials(self):
+        self.tool("agy")
+        self.agy_settings.parent.mkdir(parents=True)
+        for deny in ("mcp(orchmcp/*)", "mcp(orchmcp)", "  mcp(orchmcp/answer_prompt)  "):
+            with self.subTest(deny=deny):
+                saved = json.dumps({"permissions": {"deny": [deny], "allow": ["read_file(*)"]}}, indent=2)
+                self.agy_settings.write_text(saved)
+                self.assertIn("orchmcp deny rule", setup.register_agy(self.link))
+                self.assertEqual(self.agy_settings.read_text(), saved)
+
+    def test_register_agy_configures_empty_settings(self):
+        self.tool("agy")
+        self.agy_settings.parent.mkdir(parents=True)
+        for empty in ("", " \n\t"):
+            with self.subTest(empty=empty):
+                self.agy_settings.write_text(empty)
+                self.assertIn("permissions updated", setup.register_agy(self.link))
+                self.assertEqual(json.loads(self.agy_settings.read_text()), {"permissions": {
+                    "allow": ["mcp(orchmcp/*)"], "ask": ["mcp(orchmcp/answer_prompt)"],
+                }})
+
+    def test_register_agy_leaves_invalid_settings_alone(self):
+        self.tool("agy")
+        self.agy_settings.parent.mkdir(parents=True)
+        invalid = b'{"permissions": [\n'
+        self.agy_settings.write_bytes(invalid)
+        self.assertIn("permissions skipped", setup.register_agy(self.link))
+        self.assertEqual(self.agy_settings.read_bytes(), invalid)
+        self.assertEqual(json.loads(self.agy_path.read_text())["mcpServers"]["orchmcp"]["command"], str(self.link))
 
     def test_agy_first_run_on_empty_config(self):
         self.tool("agy")
@@ -1007,6 +1269,56 @@ class Wake(Base):
     def prompts(self):
         return [c for c in self.h.calls if c[0] == "prompt"]
 
+    def test_shared_agy_wakes_the_session_pane_even_with_another_cwd_match(self):
+        self.parent.agent, self.parent.pane, self.parent.workspace = "agy", None, None
+        jid = self.finish()
+        self.assertIsNone(self.parent.pane)
+        self.assertEqual(self.prompts(), [])
+
+        cwd_pane = self.h._pane("w1:t1")
+        session_pane = self.h._pane("w1:t1")
+        self.h.agent_state[cwd_pane] = {"pane_id": cwd_pane, "workspace_id": "w1", "agent": "agy",
+                                        "agent_status": "idle", "cwd": str(self.cwd)}
+        self.h.agent_state[session_pane] = {"pane_id": session_pane, "workspace_id": "w2", "agent": "agy",
+                                            "agent_status": "idle", "agent_session": self.parent.session_id,
+                                            "cwd": str(self.dir)}
+        self.h.screen = AGY_IDLE
+        self.m.tick()
+        self.assertEqual((self.parent.pane, self.parent.workspace), (session_pane, "w2"))
+        self.assertEqual(self.prompts(), [])
+        self.clock.t += 5
+        self.m.tick()
+        self.clock.t += 5
+        self.m.tick()
+        self.assertEqual([call[1] for call in self.prompts()], [session_pane])
+        self.assertIn(f"{jid} done", self.prompts()[0][2])
+
+    def test_shared_agy_resolves_pane_by_cwd_or_foreground_cwd(self):
+        self.parent.agent = "agy"
+        alias = self.dir / "repo-alias"
+        alias.symlink_to(self.cwd, target_is_directory=True)
+        for field in ("cwd", "foreground_cwd"):
+            with self.subTest(field=field):
+                self.parent.pane, self.parent.workspace = None, None
+                self.h.agent_state = {
+                    "w1:p1": {"pane_id": "w1:p1", "agent": "claude", "cwd": str(self.cwd)},
+                    "w1:p2": {"pane_id": "w1:p2", "agent": "agy", "cwd": str(self.dir)},
+                    "w2:p1": {"pane_id": "w2:p1", "workspace_id": "w2", "agent": "agy",
+                              "agent_session": "different-session", field: str(alias)},
+                }
+                self.assertTrue(self.m.resolve_agy_pane())
+                self.assertEqual((self.parent.pane, self.parent.workspace), ("w2:p1", "w2"))
+
+    def test_shared_agy_only_falls_back_to_an_unambiguous_agy_pane(self):
+        self.parent.agent, self.parent.pane, self.parent.workspace = "agy", None, None
+        for pane in ("w1:p2", "w1:p3"):
+            self.h.agent_state[pane] = {"pane_id": pane, "workspace_id": "w1", "agent": "agy", "cwd": str(self.dir)}
+        self.assertFalse(self.m.resolve_agy_pane())
+        self.assertIsNone(self.parent.pane)
+        del self.h.agent_state["w1:p2"]
+        self.assertTrue(self.m.resolve_agy_pane())
+        self.assertEqual((self.parent.pane, self.parent.workspace), ("w1:p3", "w1"))
+
     def test_wakes_idle_requester_once_after_delay(self):
         self.finish()
         self.m.tick()
@@ -1106,6 +1418,15 @@ class DshLog(unittest.TestCase):
         ts = dsh.turns(ev + [result("q2", {"answers": []})])
         self.assertIsNone(ts[2].question)
 
+    def test_tokens_from_messages_and_turn_end_stay_in_their_turn(self):
+        first = turn(1, final="First", usage={"input_tokens": 100, "cache_read_input_tokens": 10, "output_tokens": 7})
+        first[-1]["usage"] = {"inputTokens": 20, "cachedInputTokens": 3, "outputTokens": 5}
+        second = turn(2, final="Second")
+        second[-2]["data"]["usage"] = {"input_tokens": 50, "cached_tokens": 4, "output_tokens": 6}
+        parsed = dsh.turns(first + second + turn(3, final="No usage"))
+        counts = [(t.input_tokens, t.cached_tokens, t.output_tokens, t.total_tokens) for t in parsed.values()]
+        self.assertEqual(counts, [(120, 13, 12, 132), (50, 4, 6, 56), (0, 0, 0, 0)])
+
     def test_answer_keys(self):
         q = QUESTION[0]
         self.assertEqual(dsh.answer_keys([q], ["yes"]), [[("keys", "enter")]])
@@ -1152,6 +1473,39 @@ class DshLog(unittest.TestCase):
 
 
 class Conversation(unittest.TestCase):
+    def test_digest_strips_code_fences_before_truncating_messages(self):
+        with tempfile.TemporaryDirectory() as d:
+            projects = Path(d)
+            log = projects / "repo" / "with-code.jsonl"
+            log.parent.mkdir()
+            rows = [
+                {"type": "user", "message": {"content":
+                    "Use `greet`.\n\n```python\n" + "print('example')\n" * 70 + "```\n\nKeep the function name."}},
+                {"type": "assistant", "message": {"content":
+                    "I drafted it.\n````markdown\n```text\nnested example\n```\n````\nThe names look good."}},
+            ]
+            log.write_text("\n".join(json.dumps(row) for row in rows))
+            with mock.patch.object(context, "CLAUDE_PROJECTS", projects):
+                digest = context.conversation_digest("with-code", 4000)
+        self.assertEqual(digest, "User: Use `greet`.\n[code]\nKeep the function name.\n\n"
+                                 "Assistant: I drafted it.\n[code]\nThe names look good.")
+
+    def test_agy_workspace_metadata_takes_precedence_over_tool_directory(self):
+        with tempfile.TemporaryDirectory() as d:
+            brain = Path(d) / "brain"
+            tools_cwd, workspace = Path(d) / "tools", Path(d) / "repo"
+            tools_cwd.mkdir()
+            workspace.mkdir()
+            tools_row = {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command", "args": {"Cwd": str(tools_cwd)}}]}
+            meta_row = {"type": "USER_INPUT", "content": f"<USER_REQUEST>Task</USER_REQUEST>\n"
+                        f"<ADDITIONAL_METADATA>\nWorkspace: `{workspace}`\n</ADDITIONAL_METADATA>"}
+            with mock.patch.object(context, "AGY_BRAIN", brain):
+                write_agy_transcript(brain, "root", tools_row)
+                self.assertEqual(context.agy_workspace_cwd("root"), str(tools_cwd))
+                write_agy_transcript(brain, "root", tools_row, meta_row)
+                self.assertEqual(context.agy_workspace_cwd("root"), str(workspace))
+                self.assertIsNone(context.agy_workspace_cwd("unknown-root"))
+
     def test_digest_keeps_words_not_tools(self):
         with tempfile.TemporaryDirectory() as d:
             proj = Path(d) / "-home-x"
@@ -1247,6 +1601,34 @@ class Conversation(unittest.TestCase):
         self.assertEqual(out, "User: Call the nap tool once.\n\nAssistant: It returned: slept 1s fine.\n\nUser: Now call it again.")
 
 
+class BriefContext(Base):
+    def test_truncated_diff_starts_with_stat_and_keeps_untracked_files(self):
+        cwd = str(self.cwd)
+        context.git(cwd, "init", "-q")
+        context.git(cwd, "add", "greet.py")
+        ref = context.git(cwd, "write-tree").strip()
+        with (self.cwd / "greet.py").open("a") as f:
+            f.write("    # A long line for the diff\n" * 25)
+        (self.cwd / "extra.py").touch()
+        stat = context.git(cwd, "diff", "--stat", ref).strip()
+        patch = context.git(cwd, "diff", ref)
+        self.assertIn("greet.py", stat)
+        limit = 100
+        short = context.diff(cwd, ref, limit)
+        self.assertTrue(short.startswith(f"{stat}\n\n{patch[:limit]}\n"))
+        self.assertIn(f"diff cut at {limit} chars", short)
+        self.assertTrue(short.endswith("Untracked files: extra.py"))
+        self.assertEqual(context.diff(cwd, ref, len(patch)), patch + "\nUntracked files: extra.py")
+
+    def test_describe_files_resolves_range_and_single_line_references(self):
+        (self.cwd / "greet.py:2-3").write_text("Actual file\nwith a colon\nin its name.\n")
+        files = ["greet.py:1-2", "greet.py:2", "missing.py:1-2", "greet.py:2-3"]
+        self.assertEqual(context.describe_files(str(self.cwd), files), [
+            "- greet.py:1-2 (2 lines)", "- greet.py:2 (2 lines)", "- missing.py:1-2 (not found)",
+            "- greet.py:2-3 (3 lines)",
+        ])
+
+
 class Protocol(Base):
     def test_initialize_and_tools(self):
         out = io.StringIO()
@@ -1270,6 +1652,36 @@ class Protocol(Base):
         self.assertIn("w1 starting", msgs[0]["result"]["content"][0]["text"])
         self.assertTrue(msgs[1]["result"]["isError"])
         self.assertIn("unknown job", msgs[1]["result"]["content"][0]["text"])
+
+    def test_payload_stays_under_2800_bytes(self):
+        size = len(mcp.INSTRUCTIONS) + len(json.dumps(mcp.tools(self.m)))
+        self.assertLess(size, 2800)
+
+    def test_delegate_wait_and_auto_close_return_the_result_in_one_call(self):
+        out = io.StringIO()
+        server = mcp.Server(self.m, out=out)
+
+        def finish_waiting_job(_timeout):
+            job = self.m.jobs["w1"]
+            self.assertEqual(job["status"], "starting")
+            sid = self.a.boot(job["pane"])
+            self.m.tick()
+            self.a.log[sid] += turn(1, final="Updated greet and verified it.")
+            self.m.tick()
+
+        with mock.patch.object(self.m.changed, "wait", side_effect=finish_waiting_job) as wait:
+            server._call(7, {"name": "delegate", "arguments": {"task": "Fix greet", "wait": True, "auto_close": True}})
+        wait.assert_called_once()
+        message = json.loads(out.getvalue())
+        self.assertEqual(message["id"], 7)
+        self.assertFalse(message["result"]["isError"])
+        self.assertIn("w1 done", message["result"]["content"][0]["text"])
+        self.assertIn("Updated greet and verified it.", message["result"]["content"][0]["text"])
+        job = self.m.jobs["w1"]
+        self.assertEqual((job["status"], job["ended_as"]), ("closed", "done"))
+        self.assertIsNone(self.h.pane(job["pane"]))
+        self.assertIn(("close", job["pane"]), self.h.calls)
+        self.assertEqual(self.m.result("w1")["final"], "Updated greet and verified it.")
 
     def test_codex_initialize_sets_agent_and_thread_id(self):
         out = io.StringIO()
@@ -1309,6 +1721,56 @@ class Protocol(Base):
         self.assertEqual(self.m.parent.session_id, "sub-2")
         s._call(7, {"name": "status", "_meta": {root: "", conv: "sub-3"}})  # empty root falls back
         self.assertEqual(self.m.parent.session_id, "sub-3")
+
+    def test_shared_agy_routes_roots_to_distinct_managers_and_state_files(self):
+        shared_parent = Parent(None, None, None, str(self.dir), "agent")
+        primary = Manager(self.h, self.a, self.cfg, shared_parent, self.dir / "shared-state", clock=self.clock)
+        out = io.StringIO()
+        s = mcp.Server(primary, out=out)
+        s.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                  "params": {"protocolVersion": "2025-06-18", "clientInfo": {"name": "antigravity-client"}}})
+
+        root = "antigravity.google/root_conversation_id"
+        conv = "antigravity.google/conversation_id"
+        brain = self.dir / "brain"
+        other = self.dir / "other-repo"
+        other.mkdir()
+        workspaces = {"root-a": self.cwd, "root-b": other}
+        panes = {sid: self.h._pane("w1:t1") for sid in workspaces}
+        self.h.agent_state[panes["root-a"]] = {"pane_id": panes["root-a"], "workspace_id": "w1", "agent": "agy",
+                                               "agent_session": "root-a"}
+        self.h.agent_state[panes["root-b"]] = {"pane_id": panes["root-b"], "workspace_id": "w1", "agent": "agy",
+                                               "cwd": str(other)}
+        with mock.patch.object(context, "AGY_BRAIN", brain):
+            for mid, (sid, cwd) in enumerate(workspaces.items(), start=2):
+                write_agy_transcript(brain, sid, {"type": "USER_INPUT", "additional_metadata": {"cwd": str(cwd)}})
+                s._call(mid, {"name": "delegate", "arguments": {"task": f"Task in {sid}"},
+                              "_meta": {root: sid, conv: "shared-child"}})
+            for mid, sid in enumerate(workspaces, start=4):
+                s._call(mid, {"name": "status", "_meta": {root: sid, conv: "another-child"}})
+
+        replies = {r["id"]: r["result"] for r in map(json.loads, out.getvalue().splitlines())}
+        for mid in (2, 3, 4, 5):
+            self.assertFalse(replies[mid]["isError"], replies[mid])
+        self.assertIn("Task in root-a", replies[4]["content"][0]["text"])
+        self.assertNotIn("Task in root-b", replies[4]["content"][0]["text"])
+        self.assertIn("Task in root-b", replies[5]["content"][0]["text"])
+        self.assertNotIn("Task in root-a", replies[5]["content"][0]["text"])
+        self.assertIsNot(s._agy_managers["root-a"], s._agy_managers["root-b"])
+        self.assertIsNone(primary.parent.pane)
+        self.assertEqual(primary.jobs, {})
+        self.assertFalse(primary.state_path.exists())
+        for sid, cwd in workspaces.items():
+            with self.subTest(sid=sid):
+                manager = s._agy_managers[sid]
+                self.assertEqual(manager.state_path, primary.state_dir / "sessions" / f"{sid}.json")
+                saved = json.loads(manager.state_path.read_text())
+                parent = saved["parent"]
+                self.assertEqual((parent["session_id"], parent["cwd"], parent["pane"]), (sid, str(cwd), panes[sid]))
+                self.assertEqual(list(saved["jobs"]), ["w1"])
+                job = saved["jobs"]["w1"]
+                self.assertEqual((job["asker"], job["cwd"], job["task"]), (sid, str(cwd), f"Task in {sid}"))
+                self.assertIn(f"cwd: {cwd}", Path(job["brief"]).read_text())
 
     def test_concurrent_calls_keep_their_own_asker(self):
         root = "antigravity.google/root_conversation_id"

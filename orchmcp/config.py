@@ -13,6 +13,8 @@ DEFAULTS: dict = {
         # Who takes a job when neither the call nor its role names an agent. Empty: the only one installed, or
         # else the requester has to name one.
         "agent": "",
+        "lean": True,
+        "max_reuses": 3,
         # Worker panes open at once. More delegates queue; finished, collected workers are closed to make room.
         "max_live": 4,
         # Panes per herdr tab before a new `orchmcp` tab is opened.
@@ -24,9 +26,9 @@ DEFAULTS: dict = {
     # data_dir (where it keeps its sessions, if moved). A new name needs `kind`: one of these, or any agent herdr knows.
     "agents": {
         # accept-edits asks before every command; auto runs them in agy's sandbox and only asks about risky ones.
-        "agy": {"args": ["--mode", "auto"]},
+        "agy": {"args": ["--mode", "auto", "--no-server"]},
         # "auto": Claude Code judges each action itself; only risky ones stop for the user.
-        "claude": {"args": ["--permission-mode", "auto", "--disallowedTools", "AskUserQuestion,EnterPlanMode"],
+        "claude": {"args": ["--permission-mode", "auto", "--disallowedTools", "AskUserQuestion,EnterPlanMode,Agent"],
                    "read_only_args": ["--disallowedTools", "Edit,Write,NotebookEdit"]},
         "codex": {"read_only_args": ["--sandbox", "read-only", "--ask-for-approval", "never"]},
         "dsh": {"command": ["dsh-tui"]},
@@ -35,38 +37,31 @@ DEFAULTS: dict = {
         "pi": {"read_only_args": ["--exclude-tools", "edit,write"]},
     },
     # Per role: agent, machine, model, effort (empty: the worker's), read_only, share_conversation, result_chars (cap on
-    # what `wait` returns), instructions. Add your own the same way. The reviewer does not see the requester's conversation, so that it judges the work and not the story.
+    # what `wait` returns), instructions. Add your own the same way.
     "roles": {
         "worker": {},
-        "planner": {"read_only": True, "result_chars": 12000, "instructions": """\
-You are the planner. Do not change any files; read whatever you need and work out how the task should be done.
-Your final message is the plan, for the requester and the workers who will carry it out:
-- The approach in a few sentences, and why, where there was a real choice.
-- Numbered steps. Write each so a worker who sees nothing else can do it: goal, files, constraints, how to check it.
-  Say which steps depend on others and which can run in parallel without touching the same files.
-- Risks, and decisions that are the requester's to make."""},
-        "reviewer": {"read_only": True, "share_conversation": False, "result_chars": 12000, "instructions": """\
-You are the reviewer. Do not change any files. Review the work named in the task; if no diff is included below, start
-with `git status` and `git diff`. Read the surrounding code, and run tests or small checks to confirm what you suspect.
-Your final message is the review:
-- Findings, worst first: file:line, what goes wrong and when, how to fix it. Only real problems, not taste.
-- What you checked and how, and what you could not check.
-- Last line: `VERDICT: approve` or `VERDICT: changes needed`."""},
+        "planner": {"read_only": True, "result_chars": 2500, "instructions": (
+            "Plan the requested work in read-only mode. Give concise numbered steps as `file: change + check`. "
+            "Include essential constraints and mark dependencies and parallel steps. Limit the plan to 15 lines. Skip prose essays.")},
+        "reviewer": {"read_only": True, "share_conversation": False, "result_chars": 2500, "instructions": (
+            "You are the reviewer. Stay read-only. If no diff is given, run `git status` and `git diff`. "
+            "Report real bugs only as `file:line - issue -> fix`. Add a one-line check summary. "
+            "End with `VERDICT: approve` or `VERDICT: changes needed`.")},
     },
     # Other machines, by name: ssh (default: the name), session (herdr's), command (how to start orchmcp there),
     # enabled. Those saved in herdr (`herdr machine add`) are known without an entry here.
     "machines": {},
     "context": {
         # Hand workers a digest of the requester's recent conversation.
-        "share_conversation": True,
-        "conversation_chars": 6000,
-        "diff_chars": 20000,
+        "share_conversation": False,
+        "conversation_chars": 1500,
+        "diff_chars": 4000,
         # Cap on each dependency result copied into a brief.
-        "dependency_chars": 8000,
+        "dependency_chars": 2000,
     },
     "result": {
         # Cap on the final message `wait` returns; `result` gives the rest.
-        "chars": 4000,
+        "chars": 1200,
     },
     "wake": {
         # Prompt the requester's pane (herdr agent prompt) when results arrive and nobody is waiting.

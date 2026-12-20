@@ -29,7 +29,7 @@ from pathlib import Path
 
 from . import context, prompt
 from .compat import tomllib
-from .dsh import Turn, _json, _touched, profiles
+from .dsh import Turn, _json, _token_count, _touched, profiles
 from .herdr import Herdr, HerdrError
 
 # `herdr agent start --kind`, herdr 0.9.5
@@ -37,11 +37,8 @@ HERDR_KINDS = ("pi", "claude", "codex", "gemini", "cursor", "devin", "agy", "cli
                "copilot", "kimi", "kiro", "droid", "amp", "grok", "hermes", "kilo", "qodercli", "qwen", "letta", "maki", "muse")
 ALIASES = {"dsh-tui": "dsh", "claude-code": "claude", "claude code": "claude", "antigravity": "agy", "antigravity-cli": "agy"}
 
-ASK = ("Only if you can't go on without a decision from the requester: end your turn with a final message that starts with"
-       " `QUESTION:` and gives the question and the options. The answer arrives as your next message. If you have no"
-       " question, don't mention it.")
-GIVE_UP = ("If you could not do the task, start your final message with `FAILED:` and say why. Finished work with bad"
-           " results (a test that fails, a problem you found) is not a failure: just report it.")
+ASK = "If blocked on a choice, ask with options. Your final starts with `QUESTION:`."
+GIVE_UP = "If unable to do the task, start your final with `FAILED:` and say why."
 _QUESTION = re.compile(r"^\W*QUESTION\W{0,3}:[\s*_]*", re.I)
 _FAILED = re.compile(r"^\W*FAILED\W{0,3}:")
 
@@ -197,7 +194,8 @@ class Claude(Worker):
             if e.get("isSidechain") or e.get("isMeta") or e.get("isCompactSummary"):
                 continue
             kind = e.get("type")
-            content = (e.get("message") or {}).get("content")
+            message = e.get("message") or {}
+            content = message.get("content")
             blocks = content if isinstance(content, list) else [{"type": "text", "text": content or ""}]
             text = _join(blocks)
             if kind == "user":
@@ -211,13 +209,17 @@ class Claude(Worker):
                 elif text and not re.match(r"<(system-reminder|command-|local-command|bash-|user-prompt-submit-hook)", text):
                     f.begin(text)
             elif kind == "assistant":
-                f.say(text, (e.get("message") or {}).get("model"))
+                f.say(text, message.get("model"))
+                usage = message.get("usage")
+                if isinstance(usage, dict):
+                    f.usage(_token_count(usage, "input_tokens"), _token_count(usage, "cache_read_input_tokens"),
+                            _token_count(usage, "output_tokens"))
                 for b in blocks:
                     if b.get("type") == "tool_use":
                         f.call(b.get("name", ""), b.get("input") or {}, (b.get("input") or {}).get(self.writes.get(b.get("name"), "")), b.get("id"))
                 if e.get("isApiErrorMessage"):
                     f.end("error")
-                elif text and (e.get("message") or {}).get("stop_reason") not in (None, "tool_use", "pause_turn"):
+                elif text and message.get("stop_reason") not in (None, "tool_use", "pause_turn"):
                     f.end("answered")
             elif kind == "system" and e.get("subtype") == "turn_duration":
                 f.end("completed", only_if=("answered",))
@@ -230,11 +232,13 @@ class Codex(Worker):
 
     def command(self, job):
         out = super().command(job)
-        # Codex hides the pane's environment from MCP servers; tell its orchmcp that it is inside a worker.
+        # Codex hides the pane's environment from MCP servers. Pass the worker ID as a fallback.
         try:
             cfg = tomllib.loads((self.home("CODEX_HOME", ".codex") / "config.toml").read_text())
-            if "orchmcp" in (cfg.get("mcp_servers") or {}):
-                out += ["-c", f'mcp_servers.orchmcp.env.ORCHMCP_JOB="{job["id"]}"']
+            servers = cfg.get("mcp_servers")
+            if isinstance(servers, dict) and "orchmcp" in servers:
+                out += ["-c", "mcp_servers.orchmcp.enabled=false",
+                        "-c", f'mcp_servers.orchmcp.env.ORCHMCP_JOB="{job["id"]}"']
         except (OSError, ValueError, TypeError):
             pass
         return out
@@ -253,6 +257,9 @@ class Codex(Worker):
 
     def read(self, job, record):
         f, error = Fold(), ""
+        token_fields = ("input_tokens", "cached_input_tokens", "output_tokens")
+        totals = (0, 0, 0)
+        reported_totals = None
         for e in _rows(record):
             p = e.get("payload")
             if not isinstance(p, dict):
@@ -278,6 +285,26 @@ class Codex(Worker):
                 f.call("shell", {"command": (item.get("command") or [""])[-1]})
             elif kind == "item_completed" and item.get("type") != "Reasoning":
                 f.call(str(item.get("type")), {})
+            elif kind == "token_count":
+                info = p.get("info")
+                if not isinstance(info, dict):
+                    continue
+                last, total = info.get("last_token_usage"), info.get("total_token_usage")
+                delta = tuple(_token_count(last, key) for key in token_fields) if isinstance(last, dict) and last else None
+                if isinstance(total, dict) and total:
+                    latest = tuple(_token_count(total, key) for key in token_fields)
+                    if latest == reported_totals:
+                        continue  # rate-limit updates can repeat the last usage snapshot
+                    reported_totals = latest
+                    if latest == totals:
+                        continue  # a last-only event already accounted for this usage
+                    if delta is None:
+                        delta = tuple(max(0, new - old) for new, old in zip(latest, totals))
+                    totals = latest
+                elif delta is not None:
+                    totals = tuple(old + count for old, count in zip(totals, delta))
+                if delta is not None:
+                    f.usage(*delta)
             elif kind == "error":
                 error = str(p.get("message") or "error")
             elif kind == "task_complete":
@@ -291,22 +318,25 @@ class Codex(Worker):
 
 
 class _AgyWays:
-    """agy's safeguards, shared by Agy and by a Reporter of kind "agy": the deny rules of a read-only job, the
+    """agy's safeguards, shared by Agy and by a Reporter of kind "agy": worker deny rules, the
     screen looked at for a prompt herdr does not call blocked, and whether text may be typed into the pane now."""
 
-    def agy_command(self, job):
-        """The read-only job's command with the merged settings in a 0600 file of its own, any other job's command
-        as it is. `--mode plan` does not stop agy from editing (tested); a deny rule does, for this session only. The
-        merged settings never go on the command line nor into the job's state: the user's own ones may name a model
-        gateway, and the saved rules may hold secrets too. Rules never get lost: deny and ask are the saved ones
-        plus the ones the user gave, deny also write_file(*); for everything else the later one wins. The user's
-        own `--settings` are taken out of copies of the spec's lists, never searched for in a finished command, so
-        one inside the user's own `command` cannot be mistaken for one of ours, and a model or effort value that
-        looks like one stays what it is."""
-        if not job.get("read_only"):
-            return Worker.command(self, job)
-        cleaned, given = self._clean_agy_spec()
+    def agy_command(self, job, *, herdr: bool = False):
+        """Launch an agy worker with its permission overrides in a private file next to the brief."""
+        read_only, brief = bool(job.get("read_only")), job.get("brief")
+        if not brief:
+            if read_only:
+                raise StartFailed(f"agy read-only jobs keep their settings file next to the brief; "
+                                  f"job {job.get('id')} has none")
+            out = Worker.command(self, job)
+            return out[len(self.spec.get("command") or [self.name]):] if herdr else out
+        merge_settings = read_only or self.spec.get("worker_settings", True) is not False
+        cleaned, given = self._clean_agy_spec(read_only, merge_settings)
         out = Worker.command(self, job, cleaned)
+        if herdr:
+            out = out[len(cleaned["command"]):]
+        if not merge_settings:
+            return out
         saved = _agy_json(str(self.home("", ".gemini/antigravity-cli") / "settings.json"))
         objs = [_agy_obj(value, job) for value in given]
         merged = {}
@@ -320,14 +350,14 @@ class _AgyWays:
             for key, value in p.items():
                 if key not in ("deny", "ask"):
                     perms[key] = value  # the later one wins
-        perms["deny"] = _agy_rules(deny, ["write_file(*)"])
+        worker_denies = ["mcp(orchmcp/*)", "ask_question(*)", "invoke_subagent(*)", "run_workflow(*)", "swarm(*)"]
+        if read_only:
+            worker_denies.insert(0, "write_file(*)")
+        perms["deny"] = _agy_rules(deny, worker_denies)
         if ask:
             perms["ask"] = ask
         settings = json.dumps({**merged, "permissions": perms})
-        if not job.get("brief"):
-            raise StartFailed(f"agy read-only jobs keep their settings file next to the brief; "
-                              f"job {job.get('id')} has none")
-        p = Path(job["brief"]).with_suffix(".settings.json")
+        p = Path(brief).with_suffix(".settings.json")
         p.unlink(missing_ok=True)  # an old file of that name from an earlier start: O_EXCL would refuse it
         try:
             fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)  # 0600 from the start, it is never changed
@@ -337,12 +367,13 @@ class _AgyWays:
             f.write(settings)
         return out + ["--settings", str(p)]
 
-    def _clean_agy_spec(self):
-        """A copy of the spec with every `--settings` taken out of `command` (past its executable), `args` and
-        `read_only_args`, in that order, and the values they held, in that order."""
+    def _clean_agy_spec(self, read_only: bool, merge_settings: bool):
+        """Set the server mode and collect any settings to merge in command-line order."""
         cleaned = dict(self.spec)
         given = []
-        for key in ("command", "args", "read_only_args"):
+        server = False
+        keys = ("command", "args", "read_only_args") if read_only else ("command", "args")
+        for key in keys:
             values = self.spec.get(key) or []
             if key == "command":
                 exe, values = values[:1] or [self.spec.get("kind") or self.name], values[1:]
@@ -350,18 +381,25 @@ class _AgyWays:
                 exe = []
             keep, i = [], 0
             while i < len(values):
-                if values[i] == "--settings":
-                    if i + 1 >= len(values):
+                arg = values[i]
+                if arg == "--settings":
+                    if not merge_settings:
+                        keep.extend(values[i:i + 2])
+                    elif i + 1 >= len(values):
                         raise StartFailed("agy --settings without a value")
-                    given.append(values[i + 1])
+                    else:
+                        given.append(values[i + 1])
                     i += 2
-                elif values[i].startswith("--settings="):
-                    given.append(values[i][len("--settings="):])
-                    i += 1
-                else:
-                    keep.append(values[i])
-                    i += 1
+                    continue
+                if merge_settings and arg.startswith("--settings="):
+                    given.append(arg[len("--settings="):])
+                elif arg == "--server" and key != "read_only_args":
+                    server = True
+                elif arg not in ("--no-server", "--server"):
+                    keep.append(arg)
+                i += 1
             cleaned[key] = exe + keep
+        cleaned["args"].append("--server" if server else "--no-server")
         return cleaned, given
 
     def agy_state(self, job, state):
@@ -383,7 +421,7 @@ class _AgyWays:
             return False
 
     def agy_closed(self, job):
-        """The merged settings file of a read-only job, if command wrote one."""
+        """Remove the merged settings file if the command wrote one."""
         if job.get("brief"):
             Path(job["brief"]).with_suffix(".settings.json").unlink(missing_ok=True)
 
@@ -441,25 +479,37 @@ class Agy(_AgyWays, Worker):
                 calls.clear()
                 running, since = set(), False  # a new turn: a command left over from an earlier one must not hold it
             elif typ == "PLANNER_RESPONSE":
-                f.say(content, row.get("model"))
+                response = content or (row.get("error") if status == "ERROR" else None)
+                f.say(str(response or ""), row.get("model"))
+                f.usage(_token_count(row, "input_tokens"), _token_count(row, "cache_read_tokens"),
+                        _token_count(row, "output_tokens"))
                 calls.clear()
-                for i, c in enumerate(row.get("tool_calls") or []):
+                tool_calls = row.get("tool_calls") or []
+                if not tool_calls and row.get("name") == "ask_question":
+                    tool_calls = [row]
+                for i, c in enumerate(tool_calls):
                     name, args = str(c.get("name") or ""), c.get("args") or {}
                     cid = (row.get("step_index"), i)
                     calls.append(cid)
                     f.call(name, args, args.get("Path") if name in ("edit_file", "write_file") else None, cid)
+                    if name == "ask_question" and f.cur and (questions := args.get("questions")):
+                        f.cur.question = {"call": cid, "questions": questions}
                 if content.strip():
                     since = False  # agy answered what the background command finished with
                 if status == "CANCELED":
                     f.end("interrupted")
-                elif not row.get("tool_calls"):
+                elif status == "ERROR":
+                    f.end("error", only_if=("answered",))
+                elif status in (None, "DONE") and not tool_calls:
                     f.end("answered")
             elif typ == "ERROR_MESSAGE":
                 f.say(row.get("error") or content)
                 f.end("error")
-            elif source == "MODEL" and typ != "PLANNER_RESPONSE":  # a tool call's result, in the order of the calls
+            elif source == "MODEL" or typ == "TOOL_RESULT":  # results follow the order of the calls
                 if calls:
                     cid = calls.pop(0)
+                    if f.cur and f.cur.question and f.cur.question["call"] == cid:
+                        f.cur.question = None
                     if status in ("ERROR", "CANCELED"):
                         f.failed(cid)  # that edit did not happen after all
                         if status == "CANCELED":
@@ -504,8 +554,7 @@ class Agy(_AgyWays, Worker):
         return open_bg and self.clock() - seen < self.BACKGROUND_S  # `seen`: when `read` last saw the transcript change
 
     def report_note(self, job):
-        return ["- Don't end your turn while a command you started is still running in the background: wait for it, or stop it.",
-                "- orchmcp's own tools are switched off in this session: do the work yourself, don't delegate it."]
+        return ["- Work directly and finish or stop background commands before replying."]
 
 
 class Pi(Worker):
@@ -530,6 +579,11 @@ class Pi(Worker):
                 f.begin(_join(m.get("content")))
             elif m.get("role") == "assistant":
                 f.say(_join(m.get("content")) or m.get("errorMessage") or "", m.get("model"))
+                usage = m.get("usage")
+                if isinstance(usage, dict):
+                    f.usage(_token_count(usage, "input", "inputTokens", "input_tokens"),
+                            _token_count(usage, "cacheRead", "cache_read_input_tokens"),
+                            _token_count(usage, "output", "outputTokens", "output_tokens"))
                 for b in m.get("content") or []:
                     if isinstance(b, dict) and b.get("type") == "toolCall":
                         args = _json(b.get("arguments"))
@@ -567,6 +621,10 @@ class OpenCode(Worker):
                 f.begin(text)
                 continue
             f.say(text, m.get("modelID"))
+            tokens = m.get("tokens")
+            if isinstance(tokens, dict):
+                f.usage(_token_count(tokens, "input"), _token_count(tokens.get("cache"), "read"),
+                        _token_count(tokens, "output"))
             for p in ps:
                 if p.get("type") == "tool":
                     args = _json((p.get("state") or {}).get("input"))
@@ -639,11 +697,9 @@ class Reporter(_AgyWays, Worker):
             self.model_flags, self.effort_flags = ("--model", "{}"), ("--effort", "{}")
 
     def command(self, job):
-        if self.kind != "agy":
-            return super().command(job)[len(self.spec.get("command") or [self.name]):]  # herdr knows the executable
-        if job.get("read_only"):
-            return self.agy_command(job)[len(self._clean_agy_spec()[0]["command"]):]
-        return super().command(job)[len(self.spec.get("command") or [self.name]):]
+        if self.kind == "agy":
+            return self.agy_command(job, herdr=True)
+        return super().command(job)[len(self.spec.get("command") or [self.name]):]  # herdr knows the executable
 
     def start(self, job, command, brief, inline):
         job["reports"] = {"turn": 1, "done": [], "prompted": False, "quiet": None, "brief": str(brief), "args": command, "tries": 0}
@@ -724,7 +780,7 @@ class Reporter(_AgyWays, Worker):
 
     def closed(self, job, last):
         if self.kind == "agy":
-            self.agy_closed(job)  # the merged settings file of a read-only job, if command wrote one
+            self.agy_closed(job)
         d = self.path(job, 0).parent
         for p in d.glob(f"{job['uid'][:8]}-*.md"):
             p.unlink(missing_ok=True)
@@ -779,6 +835,12 @@ class Fold:
 
     def begin(self, prompt: str) -> None:
         self.cur = self.out[len(self.out) + 1] = Turn(len(self.out) + 1, prompt=prompt)
+
+    def usage(self, input_tokens: int = 0, cached_tokens: int = 0, output_tokens: int = 0) -> None:
+        if self.cur:
+            self.cur.input_tokens += input_tokens
+            self.cur.cached_tokens += cached_tokens
+            self.cur.output_tokens += output_tokens
 
     def say(self, text: str, model: str | None = None, again: bool = True) -> None:
         if not self.cur:

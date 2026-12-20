@@ -100,7 +100,8 @@ class Flow(Far):
         self.assertEqual([c for c in self.h.calls if c[0] in ("tab", "run")], [])  # nothing opened here
         self.assertEqual(self.m.jobs[jid]["status"], "working")
         brief = Path(self.box.jobs[jid]["brief"]).read_text()
-        for s in ("orchmcp job w1", f"Claude Code session in {self.cwd} on mac", "keep it short", "another machine, mac", f"Work in {self.box_cwd}"):
+        for s in ("orchmcp job w1", f"Requester on mac in {self.cwd}. Their copy may differ.",
+                  "keep it short", f"cwd: {self.box_cwd}."):
             self.assertIn(s, brief)
         log += turn(1, final="Done there.", files=[str(self.box_cwd / "greet.py")])
         self.step()

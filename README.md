@@ -24,7 +24,7 @@ agy / Claude Code / Codex ──MCP──▶ orchmcp ──herdr──▶ worker
 - **Nothing hidden.** Every worker is a real session in a visible pane that you can watch or take over.
 - **Any agent, any role.** No agent is special: say who plans, who works and who reviews, or let your main agent choose from those you have.
 - **Other machines too.** Use the agents of every machine linked to herdr, over SSH.
-- **Few tokens.** The main agent gets each worker's final message, word for word, and nothing else.
+- **Few tokens.** Compact MCP schemas, briefs and reports keep the handoff small.
 - **In parallel or in order.** Jobs run side by side, or one gets the reports of those before it.
 - **It comes back to you.** Workers can ask questions, and a main agent that has stopped is woken when results are ready.
 
@@ -46,11 +46,14 @@ herdr plugin install junhewk/herdr-orchmcp
 This links the `orchmcp` command into `~/.local/bin` and registers its MCP server with agy, Claude Code and
 Codex, whichever you have. Start a new session of your main agent and it has the tools.
 
-It uses the agents you already have, so there is nothing else to set up.
+For agy, setup also installs a managed skill at `~/.gemini/config/skills/orchmcp/SKILL.md`. agy loads its
+short tool reference when needed and can skip reading the individual MCP JSON schemas. Setup adds
+`mcp(orchmcp/*)` to `allow` and `mcp(orchmcp/answer_prompt)` to `ask` in
+`~/.gemini/antigravity-cli/settings.json`. Existing orchmcp deny rules take precedence.
 
-- **Check or repeat the setup:** `~/.local/bin/orchmcp setup`. Run it again after installing another agent. It adds what is missing and leaves your own settings alone.
+- **Check or repeat the setup.** Run `~/.local/bin/orchmcp setup` again after installing another agent.
 - **Update:** `herdr plugin update orchmcp`
-- **Remove:** `herdr plugin uninstall orchmcp`, then `agy mcp remove orchmcp`, `claude mcp remove orchmcp -s user`, `codex mcp remove orchmcp` and `rm ~/.local/bin/orchmcp`
+- **Remove:** `herdr plugin uninstall orchmcp`, then `agy mcp remove orchmcp`, `claude mcp remove orchmcp -s user`, `codex mcp remove orchmcp` and `rm ~/.local/bin/orchmcp`. Remove the managed agy skill and any permission entries setup added if present.
 
 ## Quick start
 
@@ -65,6 +68,9 @@ It uses the agents you already have, so there is nothing else to set up.
 If your main agent ends its turn while workers run, orchmcp types
 `[orchmcp] w1 done. Call the orchmcp wait tool to collect.` into its pane once results are ready and
 it is idle.
+
+agy also works as the main agent with `agy --server`. When the shared server has no pane ID, orchmcp
+keeps jobs separate per conversation and finds the requester's pane and workspace through `herdr agent list`.
 
 ## Agents
 
@@ -88,7 +94,11 @@ The first seven were tested live, as was the report-file way.
   agent = "opencode"
   ```
 - **Cost:** each agent uses the model it is set up with: your own plan, your API key, or a local model.
-- **Permissions:** agents run with your own settings. The exceptions are Claude Code, which gets `--permission-mode auto`, and `agy`, which gets `--mode auto`: both judge commands themselves and stop only at risky ones. Change either in `args`. If your `--settings` for agy hold a key, name a file there instead of writing the JSON into `args`: a command line is visible in the pane, and so in a prompt shown to your main agent.
+- **Permissions.** By default Claude Code gets `--permission-mode auto` and agy gets `--mode auto`. Both judge commands themselves and stop only at risky ones. Change the mode in `args`. If your agy `--settings` hold a key, pass a file path to keep it out of the pane's command line.
+- **Worker guardrails.** Codex workers disable the `orchmcp` MCP server when registered. Claude Code
+  disallows `AskUserQuestion`, `EnterPlanMode` and `Agent` by default. agy workers default to
+  `--no-server` and get a private `0600` settings file denying `mcp(orchmcp/*)`, `ask_question(*)`,
+  `invoke_subagent(*)`, `run_workflow(*)` and `swarm(*)`.
 - **Prompts that are yours to answer** (trust this folder, allow this command): the job becomes `blocked` and the main agent shows you the prompt. Answer it in the pane, or tell the main agent what to choose (*"yes, trust it"*) and it passes that on, also to another machine (both need orchmcp 0.7.2 or later). Nothing is sent if the worker's screen has changed in the meantime; you are shown the new one instead. If your main agent asks before it uses `answer_prompt`, keep it that way: orchmcp can't tell whether the choice was really yours. agy, Claude Code and Codex ask about a folder the first time they run in it; for agy, trust in a folder doesn't cover the ones below it.
 - **Hermes** doesn't tell MCP servers that they run inside a worker, so don't add orchmcp to Hermes.
 
@@ -111,7 +121,7 @@ and types its answers into dsh-tui's question dialog.
 |---|---|---|
 | `worker` (default) | the task, and permission to change files | a short report |
 | `planner` | no edits | the approach, and steps written so that each can be delegated as it is |
-| `reviewer` | no edits, and not your conversation, so it judges the work for itself | findings with file and line, then `VERDICT: approve` or `VERDICT: changes needed` |
+| `reviewer` | read-only, with the conversation digest off by default | findings with file and line, then `VERDICT: approve` or `VERDICT: changes needed` |
 
 Jobs are chained with `after`: each gets the final reports of the ones before it. Choose who plays what
 in the [configuration](#configuration), and add roles of your own the same way:
@@ -143,7 +153,7 @@ laptop:   agy / Claude Code / Codex ─▶ orchmcp ─▶ panes on the laptop
 3. Check them: `orchmcp machines`
 
    ```
-   workbox: ready; orchmcp 0.7.3; agents: claude, codex, opencode
+   workbox: ready; orchmcp 0.7.4; agents: claude, codex, opencode
    ```
 
 Then ask for it (*"on workbox"*), or give a role a home of its own: `[roles.reviewer]` `machine = "workbox"`.
@@ -163,17 +173,22 @@ What your main agent sees:
 
 | Tool | Does |
 |---|---|
-| `delegate(task, agent?, machine?, role?, model?, effort?, context?, files?, after?, cwd?, isolate?, diff?, share_conversation?, name?)` | Opens a pane, starts the agent on a brief, and returns a handle (`w1`) at once. Several calls run in parallel. |
-| `wait(handles?, all?, timeout_s?)` | Blocks until jobs finish, ask a question, or stop at a prompt. Returns the worker's exact final message, the files it changed, the model and the time. |
+| `delegate(task, agent?, machine?, role?, model?, effort?, context?, files?, after?, cwd?, isolate?, diff?, share_conversation?, name?, wait?, auto_close?, reuse?)` | Starts a worker on a brief and returns a handle (`w1`) by default. Several calls can run in parallel. |
+| `wait(handles?, all?, timeout_s?, close?)` | Blocks until jobs finish, ask a question, or stop at a prompt (default timeout 600s). Returns the final message, changed files, model, time and token count when recorded. |
 | `reply(handle, text, answers?)` | Answers a worker's question, or starts a follow-up turn in the same session. |
 | `answer_prompt(handle, choice)` | Passes on the option you chose in a prompt of the worker's agent, such as trusting a folder. |
 | `status()`, `result(handle, part)`, `cancel(handle)`, `close(handles?)` | List jobs, get the full final message, turn steps or screen, interrupt a turn, close panes. |
+
+For one job, `delegate(wait=true, auto_close=true, reuse="auto")` waits in the same call and closes
+the pane when it collects the finished report. `reuse="auto"` continues a matching worker whose
+report was collected and whose pane is still open. Use `wait(close=true)` to collect and close
+finished panes after separate calls.
 
 And for you, in a terminal:
 
 | Command | Does |
 |---|---|
-| `orchmcp status` | lists every session's jobs |
+| `orchmcp status` | lists jobs with token counts per job and per requester session, including cached session totals when recorded. Add `--all` to include sessions whose jobs are all closed. |
 | `orchmcp watch` | keeps that list on screen |
 | `orchmcp machines` | checks your other machines |
 | `orchmcp setup` | checks or repeats the setup |
@@ -185,7 +200,7 @@ Settings are in `~/.config/orchmcp/config.toml`. Every key is optional;
 
 | Section | Sets |
 |---|---|
-| `[worker]` | the default agent, how many panes may be open at once, the start timeout |
+| `[worker]` | the default agent, short briefs, the reuse limit, how many panes may be open at once, the start timeout |
 | `[agents.<name>]` | an agent's command, arguments, model and effort, or an agent of your own |
 | `[roles.<name>]` | who plays a role, where, on which model, and its instructions |
 | `[machines.<name>]` | machines that aren't saved in herdr |
@@ -194,19 +209,21 @@ Settings are in `~/.config/orchmcp/config.toml`. Every key is optional;
 
 ## How it works
 
-**Into the worker.** orchmcp builds the brief, not the main agent, so passing context costs it no tokens. The brief
-becomes the worker's first prompt, so it's visible in the pane. It holds:
+**Into the worker.** orchmcp builds the brief without using the main agent's tokens. It becomes the worker's
+first prompt, so it's visible in the pane. The brief starts with the task and the main agent's notes.
+With `[worker]` `lean = true` (the default), it asks for targeted reads and checks and a short report.
 
-- the task and the main agent's notes;
-- the files listed (by path and line count; the worker reads them itself);
-- the final reports of the jobs named in `after`, handed over directly;
-- optionally `git diff <ref>`;
-- by default, a digest of the main agent's recent conversation, taken from its agy, Claude Code or Codex transcript. It holds what was said, with no tool output and no thinking.
+- `files` lists paths with line counts. Use `path:start-end` to point the worker to a line range.
+- `after` adds the final reports of earlier jobs, up to 2000 characters each.
+- An optional `git diff <ref>` gets a `--stat` header when the patch is cut at the 4000-character cap.
+- The optional digest comes from recent user and assistant messages in the agy, Claude Code or Codex
+  transcript. It is off by default (`share_conversation = false`).
 
-**Back to the main agent.** Only the worker's final message, plus a line of metadata. One that starts with
+**Back to the main agent.** The worker's final message comes with a short line of metadata. One that starts with
 `QUESTION:` comes back as a question, and one that starts with `FAILED:` as a failed job, which also stops the jobs
 waiting for it. A turn that ends in an error, such as a usage limit, counts as failed too. `reply` can continue
-either. Long messages are cut (default 4000 characters); `result` has the rest, the turn's steps, or the screen.
+either. Long messages are cut at 1200 characters by default, or 2500 for planners and reviewers.
+`result` has the full message, the turn's steps or the screen.
 
 **In between.** Each agent already keeps a record of its session: a transcript, a log or a database. orchmcp follows
 that, not the screen, to know when a turn ends, what the final message is and which files changed. Follow-ups are typed
@@ -217,21 +234,20 @@ The design, and the facts about each agent it rests on, are in [docs/SPEC.md](do
 ## Troubleshooting
 
 - **`stream did not contain valid UTF-8` at "Install this plugin?"** A half-deleted non-Latin letter does that. Add `--yes`.
-- **agy asks before each orchmcp tool.** Choose "always allow" in its prompt, or put `"permissions": {"allow": ["mcp(orchmcp/*)"], "ask": ["mcp(orchmcp/answer_prompt)"]}` in `~/.gemini/antigravity-cli/settings.json`. That keeps `answer_prompt` asking, as it should.
+- **agy asks before each orchmcp tool.** Run `orchmcp setup` to add the permission rules. If it skipped them, check for an orchmcp deny rule in `~/.gemini/antigravity-cli/settings.json`.
 - **`wait` ends after 3 minutes in agy.** Its entry in `~/.gemini/config/mcp_config.json` needs the `timeoutSeconds` that `orchmcp setup` writes; `agy mcp add` leaves it out.
 - **The main agent has no orchmcp tools.** Start a new session, or reconnect with `/mcp` in Claude Code. `~/.local/bin/orchmcp setup` says what is registered; herdr only shows that output when an install fails.
 - **`orchmcp: command not found`.** `~/.local/bin` isn't on your PATH, as on a new Mac. The agents don't need it; type the full path yourself.
 - **A job is `blocked`.** Its agent asks something only you should answer. Answer it in the pane, or tell your main agent what to choose. It can do that for the menus of agy, Claude Code and Codex; others need you in the pane.
-- **Workers open in the wrong place, or the main agent isn't woken.** It has to run inside herdr, so that `HERDR_PANE_ID` is set.
+- **Workers open in the wrong place, or the main agent isn't woken.** Run the main agent inside herdr. Check `HERDR_PANE_ID` for a dedicated session or `herdr agent list` for shared agy.
 - **Codex ends `wait` early, or can't reach herdr or other machines.** Its entry in `~/.codex/config.toml` needs the `env_vars` and the 31-minute limit that `orchmcp setup` writes. Setup names any variables that are missing from an entry you changed.
 
 ## Limitations
 
 - **Less tested on a Mac.** It is developed on Linux. On macOS 27, the tests of 0.7.2 pass with the Python that comes with it, and Claude Code, Codex and Hermes have run as workers, as has dsh-tui on a Linux machine from there. agy and the other agents haven't been tried on a Mac.
 - **Answering a question from dsh-tui types into its dialog.** It's a narrow, verified key sequence, but it is still typing, and several options of a multi-select question are recorded as free text.
-- **`agy --server` can't be the main agent.** A shared agy server starts its MCP servers once, outside your pane, so orchmcp can't tell which pane is yours. Plain `agy` is fine, also while such a server runs.
 - **agy takes a model name it doesn't know without a word** and uses its default. `wait` shows the model that did the work.
-- **Slash commands can't be injected.** Every job gets a fresh pane and session instead of `/new`, and follow-ups continue that session.
+- **Slash commands can't be injected.** New workers start in their own panes and sessions. `reply` and `reuse` continue the session.
 - **Waking the main agent submits a prompt to its pane.** If you're typing there at that moment, the two can mix. Set `[wake]` `enabled = false` to rely on `wait` only.
 - **The list of changed files holds only changes made through an agent's edit tools,** not those made by shell commands.
 - **Session records are the agents' own formats** and can change with a new version. If one does, set `record = false` under `[agents.<name>]` to have it report through a file instead.

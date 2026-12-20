@@ -20,6 +20,10 @@ from orchmcp.jobs import JobError  # noqa: E402
 from tests.test_jobs import Base, turn  # noqa: E402
 
 
+AGY_WORKER_DENIES = ["mcp(orchmcp/*)", "ask_question(*)", "invoke_subagent(*)", "run_workflow(*)", "swarm(*)"]
+AGY_READ_ONLY_DENIES = ["write_file(*)", *AGY_WORKER_DENIES]
+
+
 def lines(path: Path, rows: list, mode="a"):
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open(mode) as f:
@@ -356,6 +360,10 @@ class Agents(Base):
         r = self.m.wait([job["id"]], timeout_s=0)["ready"]
         return r[0] if r else None
 
+    def assert_tokens(self, parsed, input_tokens, cached_tokens, output_tokens):
+        self.assertEqual((parsed.input_tokens, parsed.cached_tokens, parsed.output_tokens, parsed.total_tokens),
+                         (input_tokens, cached_tokens, output_tokens, input_tokens + output_tokens))
+
     def check_three_turns(self, job, final="RESULT 1", model="m1", files=("hello.txt",)):
         v = self.got(job) or self.got(job)
         self.assertEqual((v["status"], v["final"], v["model"], v["files"], v["turn"], v["reason"]),
@@ -369,8 +377,25 @@ class Claude(Agents):
     def user(self, content, **kw):
         return {"type": "user", "message": {"role": "user", "content": content}, **kw}
 
-    def say(self, stop, *blocks):
-        return {"type": "assistant", "message": {"model": "m1", "stop_reason": stop, "content": list(blocks)}}
+    def say(self, stop, *blocks, **message):
+        return {"type": "assistant", "message": {"model": "m1", "stop_reason": stop, "content": list(blocks), **message}}
+
+    def test_reads_usage_from_each_assistant_message_in_its_turn(self):
+        log = self.dir / "claude.jsonl"
+        lines(log, [self.user("First task"),
+                    self.say("tool_use", {"type": "tool_use", "name": "Read", "input": {"file_path": "greet.py"}},
+                             usage={"input_tokens": 100, "cache_read_input_tokens": 35, "output_tokens": 9}),
+                    {**self.say("end_turn", {"type": "text", "text": "Subagent"},
+                                usage={"input_tokens": 900, "output_tokens": 90}), "isSidechain": True},
+                    self.say("end_turn", {"type": "text", "text": "First result"},
+                             usage={"input_tokens": 160, "cache_read_input_tokens": 60, "output_tokens": 16}),
+                    self.user("Follow-up"),
+                    self.say("end_turn", {"type": "text", "text": "Second result"},
+                             usage={"input_tokens": 12, "output_tokens": 4})])
+        parsed = self.m._worker({"agent": "claude"}).read({}, log)
+        self.assertEqual([t.final for t in parsed.values()], ["First result", "Second result"])
+        self.assert_tokens(parsed[1], 260, 95, 25)
+        self.assert_tokens(parsed[2], 12, 0, 4)
 
     def test_turns(self):
         job, cmd = self.start("claude", model="haiku", effort="low")
@@ -409,11 +434,35 @@ class Codex(Agents):
     def item(self, kind, **p):
         return self.ev("item_completed", item={"type": kind, **p})
 
+    def test_reads_token_deltas_and_ignores_repeated_total_usage(self):
+        def usage(input_tokens, cached_input_tokens, output_tokens):
+            return {"input_tokens": input_tokens, "cached_input_tokens": cached_input_tokens,
+                    "output_tokens": output_tokens}
+
+        log = self.dir / "codex.jsonl"
+        first = self.ev("token_count", info={"last_token_usage": usage(100, 20, 10),
+                                             "total_token_usage": usage(100, 20, 10)})
+        cumulative = self.ev("token_count", info={"total_token_usage": usage(160, 32, 19)})
+        lines(log, [self.ev("task_started"), self.ev("token_count", info=None), first, first, cumulative,
+                    self.ev("task_complete", last_agent_message="First result"),
+                    self.ev("task_started"), cumulative,
+                    self.ev("token_count", info={"total_token_usage": usage(200, 37, 25)}),
+                    self.ev("token_count", info={"last_token_usage": usage(15, 3, 2)}),
+                    self.ev("token_count", info={"total_token_usage": usage(215, 40, 27)}),
+                    self.ev("task_complete", last_agent_message="Second result")])
+        parsed = self.m._worker({"agent": "codex"}).read({}, log)
+        self.assertEqual([t.final for t in parsed.values()], ["First result", "Second result"])
+        self.assert_tokens(parsed[1], 160, 32, 19)
+        self.assert_tokens(parsed[2], 55, 8, 8)
+
     def test_turns(self):
         (self.data / "codex/config.toml").write_text('[mcp_servers.orchmcp]\ncommand = "x"\n')
         job, cmd = self.start("codex", model="gpt-6.2-sol", effort="max")
-        for s in ("codex -m gpt-6.2-sol -c 'model_reasoning_effort=\"max\"'", "mcp_servers.orchmcp.env.ORCHMCP_JOB"):
-            self.assertIn(s, cmd)
+        args = shlex.split(cmd)
+        self.assertEqual(args[:3], ["codex", "-m", "gpt-6.2-sol"])
+        overrides = [args[i + 1] for i, arg in enumerate(args) if arg == "-c"]
+        self.assertEqual(overrides, ['model_reasoning_effort="max"', "mcp_servers.orchmcp.enabled=false",
+                                     f'mcp_servers.orchmcp.env.ORCHMCP_JOB="{job["id"]}"'])
         day = self.data / "codex/sessions/2026/12/19"
         lines(day / f"rollout-2026-12-19T15-00-00-{'0' * 36}.jsonl", [self.item("UserMessage", content=[{"type": "text", "text": "other"}])])
         log = day / f"rollout-2026-12-19T15-05-18-{'1' * 36}.jsonl"
@@ -490,9 +539,74 @@ class AgyAgent(Agents):
         """The settings a read-only agy command passes: the merged ones, in the file next to the brief."""
         return json.loads(Path(cmd[cmd.index("--settings") + 1]).read_text())
 
+    def test_reads_usage_from_planner_steps_in_each_turn(self):
+        job = {"session": "conv-1"}
+        log = self.transcript(job)
+        lines(log, [self.row(0, "USER_INPUT", "USER_EXPLICIT", content="First task"),
+                    self.row(1, "PLANNER_RESPONSE", input_tokens=100, cache_read_tokens=30, output_tokens=7,
+                             tool_calls=[{"name": "read_file", "args": {"Path": "greet.py"}}]),
+                    self.row(2, "GENERIC", content="Read greet.py", input_tokens=999),
+                    self.row(3, "PLANNER_RESPONSE", content="First result", input_tokens=180,
+                             cache_read_tokens=80, output_tokens=13),
+                    self.row(4, "USER_INPUT", "USER_EXPLICIT", content="Follow-up"),
+                    self.row(5, "PLANNER_RESPONSE", content="Second result", input_tokens=5, output_tokens=3)])
+        parsed = self.m._worker({"agent": "agy"}).read(job, log)
+        self.assertEqual([t.final for t in parsed.values()], ["First result", "Second result"])
+        self.assert_tokens(parsed[1], 280, 110, 20)
+        self.assert_tokens(parsed[2], 5, 0, 3)
+
+    def test_running_planner_response_does_not_end_the_turn(self):
+        job, _ = self.start("agy")
+        log = self.transcript(job)
+        lines(log, [self.ask(job), self.row(1, "PLANNER_RESPONSE", status="RUNNING", content="Partial text")])
+        self.state(job["pane"], "idle")
+        self.assertIsNone(self.got(job))  # locate the session
+        worker = self.m._worker(job)
+        parsed = worker.read(job, log)[1]
+        self.assertEqual((parsed.final, parsed.ended, parsed.reason), ("Partial text", False, None))
+        self.assertIsNone(self.got(job))
+        self.assertEqual(job["status"], "working")
+        lines(log, [self.row(1, "PLANNER_RESPONSE", status="DONE", content="Complete result")])
+        v = self.got(job)
+        self.assertEqual((v["status"], v["final"]), ("done", "Complete result"))
+
+    def test_error_status_on_planner_response_ends_the_turn(self):
+        job, _ = self.start("agy")
+        log = self.transcript(job)
+        lines(log, [self.ask(job), self.row(1, "PLANNER_RESPONSE", status="ERROR", error="Gateway unavailable")])
+        self.state(job["pane"], "idle")
+        self.assertIsNone(self.got(job))
+        parsed = self.m._worker(job).read(job, log)[1]
+        self.assertEqual((parsed.ended, parsed.reason, parsed.final), (True, "error", "Gateway unavailable"))
+        v = self.got(job)
+        self.assertEqual((v["status"], v["reason"], v["final"]), ("failed", "error", "Gateway unavailable"))
+
+    def test_detects_ask_question_until_the_tool_result_arrives(self):
+        job = {"session": "conv-1"}
+        log = self.transcript(job)
+        worker = self.m._worker({"agent": "agy"})
+        questions = [{"question": "Which format?", "options": [{"label": "Text"}, {"label": "JSON"}]}]
+        ask = {"name": "ask_question", "args": {"questions": questions}}
+        for fields, question_call in (({"tool_calls": [{"name": "read_file", "args": {}}, ask]}, 1), (ask, 0)):
+            with self.subTest(fields=fields):
+                lines(log, [self.row(0, "USER_INPUT", "USER_EXPLICIT", content="Export the report"),
+                            self.row(1, "PLANNER_RESPONSE", status="RUNNING", **fields)], mode="w")
+                if question_call:
+                    lines(log, [self.row(2, "TOOL_RESULT", content="Read the report")])
+                parsed = worker.read(job, log)[1]
+                self.assertFalse(parsed.ended)
+                self.assertEqual(parsed.question, {"call": (1, question_call), "questions": questions})
+                lines(log, [self.row(3, "TOOL_RESULT", "USER_EXPLICIT", content="JSON")])
+                self.assertIsNone(worker.read(job, log)[1].question)
+
     def test_turns(self):
         job, cmd = self.start("agy", model="gemini-4-neon-high", effort="high")
-        self.assertIn("agy --mode auto --model gemini-4-neon-high --effort high --prompt-interactive ", cmd)
+        args = shlex.split(cmd)
+        self.assertEqual(args[:8], ["agy", "--mode", "auto", "--no-server", "--model", "gemini-4-neon-high",
+                                    "--effort", "high"])
+        self.assertIn("--prompt-interactive", args)
+        self.assertNotIn("--server", args)
+        self.assertEqual(self.settings_of(cmd), {"permissions": {"deny": AGY_WORKER_DENIES}})
         log = self.transcript(job)
         lines(log, [self.ask(job)])
         # other conversations: one with another job's marker, one whose first row is not ours at all
@@ -686,11 +800,20 @@ class AgyAgent(Agents):
         v = self.got(job)
         self.assertEqual((v["status"], v["final"]), ("failed", "The user declined this: touch x1.txt"))
 
-    def test_report_note_says_the_tools_are_off(self):
+    def test_report_note_is_compact(self):
         job, _ = self.start("agy")
         brief = Path(job["brief"]).read_text()
-        self.assertIn("- orchmcp's own tools are switched off in this session: do the work yourself, don't delegate it.", brief)
-        self.assertIn("still running in the background", brief)  # the background note is still there
+        note = "- Work directly and finish or stop background commands before replying."
+        self.assertEqual(self.m._worker(job).report_note(job), [note])
+        self.assertIn(note, brief.splitlines())
+
+    def test_explicit_server_flag_replaces_no_server(self):
+        self.cfg["agents"]["agy"]["args"].append("--server")
+        _, cmd = self.start("agy")
+        args = shlex.split(cmd)
+        self.assertEqual(args.count("--server"), 1)
+        self.assertNotIn("--no-server", args)
+        self.assertEqual(self.settings_of(cmd), {"permissions": {"deny": AGY_WORKER_DENIES}})
 
     def test_read_only_keeps_the_users_saved_rules(self):
         (self.data / "agy/settings.json").write_text(json.dumps(
@@ -703,16 +826,19 @@ class AgyAgent(Agents):
         self.assertNotIn("modelSelection", s)  # only the permissions leave the saved file
         self.assertNotIn("gemini", cmd)  # and nothing of the saved settings is on the command line
         self.assertEqual(s["permissions"], {"allow": ["run_command(git status)"], "ask": ["write_file(*.md)"],
-                                            "deny": ["read_file(secrets)", "write_file(*)"]})
-        _, cmd = self.start("agy")  # not read-only: no --settings
-        self.assertNotIn("--settings", cmd)
+                                            "deny": ["read_file(secrets)", *AGY_READ_ONLY_DENIES]})
+        _, cmd = self.start("agy")
+        self.assertEqual(self.settings_of(cmd)["permissions"], {
+            "allow": ["run_command(git status)"], "ask": ["write_file(*.md)"],
+            "deny": ["read_file(secrets)", *AGY_WORKER_DENIES],
+        })
 
     def test_missing_or_empty_saved_settings_mean_no_saved_rules(self):
         _, cmd = self.start("agy", role="planner")  # no settings.json at all
-        self.assertEqual(self.settings_of(cmd), {"permissions": {"deny": ["write_file(*)"]}})
+        self.assertEqual(self.settings_of(cmd), {"permissions": {"deny": AGY_READ_ONLY_DENIES}})
         (self.data / "agy/settings.json").write_text("")
         _, cmd = self.start("agy", role="planner")
-        self.assertEqual(self.settings_of(cmd), {"permissions": {"deny": ["write_file(*)"]}})
+        self.assertEqual(self.settings_of(cmd), {"permissions": {"deny": AGY_READ_ONLY_DENIES}})
 
     def test_a_broken_saved_settings_file_fails_the_start(self):
         # the user's deny rules must not be lost silently: a saved file that exists and cannot be used stops the job
@@ -733,7 +859,7 @@ class AgyAgent(Agents):
         p = Path(cmd[cmd.index("--settings") + 1])
         self.assertEqual(p, self.dir / "w1.settings.json")
         self.assertEqual(p.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(json.loads(p.read_text()), {"permissions": {"deny": ["write_file(*)"]}})
+        self.assertEqual(json.loads(p.read_text()), {"permissions": {"deny": AGY_READ_ONLY_DENIES}})
 
     def test_every_settings_flag_is_taken_out_and_merged_once(self):
         (self.data / "agy/settings.json").write_text(json.dumps({"permissions": {"deny": ["saved-deny"]}}))
@@ -746,7 +872,7 @@ class AgyAgent(Agents):
         self.assertEqual(cmd.count("--settings"), 1)  # all of the user's taken out, exactly one added
         s = self.merged(cmd)
         self.assertEqual(s["theme"], "b")  # the later one wins for everything but the rules
-        self.assertEqual(s["permissions"]["deny"], ["saved-deny", "first", "second", "write_file(*)"])
+        self.assertEqual(s["permissions"]["deny"], ["saved-deny", "first", "second", *AGY_READ_ONLY_DENIES])
         self.assertNotIn("a.json", " ".join(cmd))  # the user's files stay off the command line
         self.assertNotIn("b.json", " ".join(cmd))
         # a model or effort value that looks like --settings is not the user's settings: it stays what it is
@@ -789,7 +915,7 @@ class AgyAgent(Agents):
         for bad in ('{"permissions": "nope"}', '{"permissions": {"deny": 5}}', '{"permissions": {"deny": null}}'):
             (self.data / "agy/settings.json").write_text(bad)
             _, cmd = self.start("agy", role="planner")
-            self.assertEqual(self.settings_of(cmd), {"permissions": {"deny": ["write_file(*)"]}})
+            self.assertEqual(self.settings_of(cmd), {"permissions": {"deny": AGY_READ_ONLY_DENIES}})
 
     def test_inline_settings_are_merged_into_the_settings_file(self):
         (self.data / "agy/settings.json").write_text(json.dumps(
@@ -798,14 +924,16 @@ class AgyAgent(Agents):
         _, cmd = self.start("agy", role="planner")  # no permissions there: they come from the saved settings
         self.assertEqual(cmd.count("--settings"), 1)  # the user's flag is taken out; the file's path is passed
         s = self.settings_of(cmd)
-        self.assertEqual((s["theme"], s["permissions"]["deny"]), ("light", ["read_file(secrets)", "write_file(*)"]))
+        self.assertEqual((s["theme"], s["permissions"]["deny"]), ("light", ["read_file(secrets)", *AGY_READ_ONLY_DENIES]))
         self.cfg["agents"]["agy"]["args"] = ["--mode", "auto", "--settings", '{"permissions": {"deny": ["mine"]}}']
         _, cmd = self.start("agy", role="planner")  # its own permissions: the saved rules stay in, without duplicates
         s = self.settings_of(cmd)
-        self.assertEqual((s.get("theme"), s["permissions"]["deny"]), (None, ["read_file(secrets)", "mine", "write_file(*)"]))
-        self.cfg["agents"]["agy"]["args"] = ["--mode", "auto", "--settings", '{"permissions": {"deny": ["mine"]}}']
-        _, cmd = self.start("agy")  # not read-only: the user's own flag is left as it is
-        self.assertIn("""--settings '{"permissions": {"deny": ["mine"]}}'""", cmd)
+        self.assertEqual((s.get("theme"), s["permissions"]["deny"]),
+                         (None, ["read_file(secrets)", "mine", *AGY_READ_ONLY_DENIES]))
+        _, cmd = self.start("agy")
+        self.assertEqual(shlex.split(cmd).count("--settings"), 1)
+        s = self.settings_of(cmd)
+        self.assertEqual(s["permissions"]["deny"], ["read_file(secrets)", "mine", *AGY_WORKER_DENIES])
 
     def test_a_settings_file_stays_off_the_command_line(self):
         (self.dir / "briefs").mkdir()
@@ -821,7 +949,7 @@ class AgyAgent(Agents):
         self.assertNotIn("run_command(ls)", " ".join(cmd))  # they may hold keys
         self.assertEqual(p.stat().st_mode & 0o777, 0o600)  # created with that mode, never changed after
         self.assertEqual(json.loads(p.read_text()),
-                         {"theme": "light", "permissions": {"allow": ["run_command(ls)"], "deny": ["write_file(*)"]}})
+                         {"theme": "light", "permissions": {"allow": ["run_command(ls)"], "deny": AGY_READ_ONLY_DENIES}})
         w.closed(job, True)
         self.assertFalse(p.exists())
 
@@ -835,7 +963,7 @@ class AgyAgent(Agents):
         with mock.patch.dict(os.environ, {"HOME": str(home)}):
             cmd = w.command(job)
         s = json.loads(Path(cmd[cmd.index("--settings") + 1]).read_text())
-        self.assertEqual(s["permissions"]["deny"], ["mine", "write_file(*)"])
+        self.assertEqual(s["permissions"]["deny"], ["mine", *AGY_READ_ONLY_DENIES])
 
     def test_a_broken_settings_value_fails_the_start(self):
         job = {"id": "w1", "cwd": str(self.cwd), "read_only": True, "brief": str(self.dir / "w1.md")}
@@ -852,13 +980,13 @@ class AgyAgent(Agents):
         cmd = w.command(job)
         self.assertEqual(cmd.count("--settings"), 1)  # the equals form is taken out; one flag of ours is added
         s = self.merged(cmd)
-        self.assertEqual(s["permissions"]["deny"], ["mine", "write_file(*)"])
+        self.assertEqual(s["permissions"]["deny"], ["mine", *AGY_READ_ONLY_DENIES])
         (self.cwd / "u.json").write_text("{}")
         self.cfg["agents"]["agy"]["args"] = ["--settings=u.json"]
         cmd = w.command(job)
         p = Path(cmd[cmd.index("--settings") + 1])
         self.assertEqual(p, self.dir / "w1.settings.json")  # a file: the merged settings go next to the brief
-        self.assertEqual(json.loads(p.read_text())["permissions"]["deny"], ["write_file(*)"])
+        self.assertEqual(json.loads(p.read_text())["permissions"]["deny"], AGY_READ_ONLY_DENIES)
 
     def test_rules_are_merged_never_lost(self):
         (self.data / "agy/settings.json").write_text(json.dumps(
@@ -871,7 +999,7 @@ class AgyAgent(Agents):
         s = self.merged(cmd)
         self.assertEqual(s["theme"], "light")  # the user's own keys stay
         self.assertEqual(s["permissions"], {"allow": ["given-allow"], "ask": ["saved-ask", "given-ask"],
-                                            "deny": ["saved-deny", "given-deny", "write_file(*)"], "extra": 1})
+                                            "deny": ["saved-deny", "given-deny", *AGY_READ_ONLY_DENIES], "extra": 1})
 
     def test_inline_settings_of_the_wrong_shape_fall_back_to_the_saved_ones(self):
         (self.data / "agy/settings.json").write_text(json.dumps(
@@ -879,7 +1007,7 @@ class AgyAgent(Agents):
         self.cfg["agents"]["agy"]["args"] = ["--mode", "auto", "--settings", '{"permissions": 5, "theme": "light"}']
         _, cmd = self.start("agy", role="planner")  # permissions of the wrong type: missing, the saved ones come
         s = self.settings_of(cmd)
-        self.assertEqual((s["theme"], s["permissions"]["deny"]), ("light", ["read_file(secrets)", "write_file(*)"]))
+        self.assertEqual((s["theme"], s["permissions"]["deny"]), ("light", ["read_file(secrets)", *AGY_READ_ONLY_DENIES]))
 
     def test_agy_menus(self):
         options, at = prompt.menu(self.AGY_COMMAND)
@@ -979,6 +1107,46 @@ class AgyAgent(Agents):
         self.assertTrue(prompt.same(screen, screen.replace("● Running… (12s)", "  Running… (13s)")))
         self.assertFalse(prompt.same(screen, screen.replace("sleep 10", "sleep 20")))  # digits count from the ─ line on
 
+    def test_focused_excerpt_bounds_an_unrecognized_screen(self):
+        shown = [f"line {i}" for i in range(40)]
+        screen = "\n\n".join(shown)
+        self.assertEqual(prompt.focused_excerpt(screen).splitlines(), shown[-24:])
+        self.assertEqual(prompt.focused_excerpt(screen, max_lines=3).splitlines(), shown[-3:])
+        self.assertEqual(prompt.focused_excerpt(screen, max_lines=0), "")
+
+    def test_blocked_report_is_compact_but_answer_checks_the_full_screen(self):
+        job, _ = self.start("agy")
+        pane = job["pane"]
+        prefix = "Earlier output\n" + "\n".join(f"Log line {i}" for i in range(40))
+        self.h.screen = prefix + "\n" + self.AGY_COMMAND
+        self.state(pane, "blocked")
+        self.m.tick()
+        self.clock.t += 4
+        v = self.got(job)
+        self.assertEqual(v["status"], "blocked")
+        self.assertLessEqual(len(v["screen"].splitlines()), 24)
+        self.assertIn("Run this command?", v["screen"])
+        self.assertIn("4. No, cancel", v["screen"])
+        self.assertNotIn("Earlier output", mcp.fmt_job(v))
+        self.assertEqual(job["screen"], prompt.excerpt(self.h.screen))
+        self.assertTrue(job["screen"].startswith("Earlier output\n"))
+
+        self.h.screen = self.h.screen.replace("Earlier output", "Changed output")
+        with mock.patch.object(self.h, "keys") as keys:
+            with self.assertRaisesRegex(JobError, "no longer shows the prompt"):
+                self.m.answer_prompt(job["id"], "1")
+            keys.assert_not_called()
+
+        def enter(p, *keys):
+            self.h.screen = AGY_IDLE_HALF
+            self.state(p, "working")
+
+        with mock.patch.object(self.h, "keys", side_effect=enter) as keys:
+            answer = self.m.answer_prompt(job["id"], "1")
+            keys.assert_called_once_with(pane, "enter")
+        self.assertEqual(answer["status"], "starting")
+        self.assertIn("Yes, run command", answer["prompt_answer"])
+
     def test_agy_footer_cut_off_still_counts(self):
         cut = self.AGY_COMMAND.replace("  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command", "  ↑/↓ Navi")
         self.assertTrue(prompt.waiting(cut))
@@ -1064,7 +1232,7 @@ class AgyAgent(Agents):
         cmd = self.m._worker({"agent": "agy"}).command(job)
         self.assertEqual(cmd.count("--settings"), 1)  # the user's one is taken out, one of ours is added
         self.assertNotIn("mine.json", " ".join(cmd))
-        self.assertEqual(self.merged(cmd)["permissions"]["deny"], ["mine", "write_file(*)"])
+        self.assertEqual(self.merged(cmd)["permissions"]["deny"], ["mine", *AGY_READ_ONLY_DENIES])
         reporter = self.m._worker({"agent": "agy", "reports": {"turn": 1, "done": []}}).command(job)
         self.assertEqual(reporter.count("--settings"), 1)
         self.assertNotEqual(reporter[0], "agy")  # herdr knows the executable
@@ -1136,6 +1304,20 @@ class PiAgent(Agents):
     def msg(self, role, text="", **kw):
         return {"type": "message", "message": {"role": role, "content": [{"type": "text", "text": text}] + kw.pop("calls", []), **kw}}
 
+    def test_reads_usage_from_assistant_messages_only(self):
+        log = self.dir / "pi.jsonl"
+        lines(log, [self.msg("user", "First task"),
+                    self.msg("assistant", stopReason="toolUse", usage={"input": 90, "cacheRead": 10, "output": 6}),
+                    self.msg("toolResult", "ok", usage={"input": 999}),
+                    self.msg("assistant", "First result", stopReason="stop", usage={"input": 110, "cacheRead": 25, "output": 12}),
+                    self.msg("user", "Follow-up"),
+                    self.msg("assistant", "Second result", stopReason="stop",
+                             usage={"inputTokens": 30, "cache_read_input_tokens": 5, "outputTokens": 7})])
+        parsed = self.m._worker({"agent": "pi"}).read({}, log)
+        self.assertEqual([t.final for t in parsed.values()], ["First result", "Second result"])
+        self.assert_tokens(parsed[1], 200, 35, 18)
+        self.assert_tokens(parsed[2], 30, 5, 7)
+
     def test_turns(self):
         job, cmd = self.start("pi", effort="high")
         self.assertIn(f"pi --thinking high --session-id {job['uid']} -- ", cmd)
@@ -1157,6 +1339,7 @@ class OpenCodeAgent(Agents):
         self.assertIn('opencode --model local/q --prompt "$(cat ', cmd)
         self.m.tick()  # no database yet
         db = sqlite3.connect(self.data / "opencode/opencode.db")
+        self.addCleanup(db.close)
         db.executescript("create table session(id, parent_id); create table message(id, session_id, time_created, data);"
                          "create table part(id, message_id, session_id, time_created, data);")
         n = [0]
@@ -1170,18 +1353,25 @@ class OpenCodeAgent(Agents):
         text = lambda t: {"type": "text", "text": t}
         db.executemany("insert into session values (?,?)", [("child", "root"), ("root", None)])
         add("child", {"role": "user"}, text(workers.marker(job)))
+        add("child", {"role": "assistant", "tokens": {"input": 900, "output": 55}})
         add("root", {"role": "user"}, text(workers.marker(job)))
-        add("root", {"role": "assistant", "modelID": "m1", "finish": "tool-calls", "time": {"completed": 1}},
+        add("root", {"role": "assistant", "modelID": "m1", "finish": "tool-calls", "time": {"completed": 1},
+                     "tokens": {"input": 120, "cache": {"read": 30, "write": 10}, "output": 7}},
             {"type": "tool", "tool": "write", "state": {"input": {"filePath": f"{self.cwd}/hello.txt"}}})
         self.assertIsNone(self.got(job))
         self.assertEqual(job["session"], "root")
         other = {**job, "session": "child"}  # same database, other session
         self.assertEqual(self.m._worker(job).turns(other)[1].calls, [])
         self.assertEqual(len(self.m._worker(job).turns(job)[1].calls), 1)
-        add("root", {"role": "assistant", "modelID": "m1", "finish": "stop", "time": {"completed": 1}}, text("RESULT 1"))
+        add("root", {"role": "assistant", "modelID": "m1", "finish": "stop", "time": {"completed": 1},
+                     "tokens": {"input": 150, "cache": {"read": 80}, "output": 20}}, text("RESULT 1"))
         self.check_three_turns(job)
         add("root", {"role": "user"}, text("second"))
-        add("root", {"role": "assistant", "modelID": "m1", "error": {"name": "MessageAbortedError", "data": {}}})
+        add("root", {"role": "assistant", "modelID": "m1", "error": {"name": "MessageAbortedError", "data": {}},
+                     "tokens": {"input": 12, "output": 2}})
+        parsed = self.m._worker(job).read(job, job["record"])
+        self.assert_tokens(parsed[1], 270, 110, 27)
+        self.assert_tokens(parsed[2], 12, 0, 2)
         self.m.cancel(job["id"])
         self.assertEqual([c for c in self.h.calls if c[0] == "keys"], [("keys", job["pane"], "esc")] * 2)
         self.state(job["pane"], "idle")
@@ -1249,7 +1439,10 @@ class AnyHerdrAgent(Agents):
         self.h.agent_state.pop(job["pane"])
         self.m.tick()  # herdr refused the first start: the shell was not ready
         self.m.tick()
-        self.assertEqual(self.h.started, [("agy", ["--mode", "auto", "--model", "gemini-4"])] * 2)
+        settings = Path(job["brief"]).with_suffix(".settings.json")
+        args = ["--mode", "auto", "--no-server", "--model", "gemini-4", "--settings", str(settings)]
+        self.assertEqual(self.h.started, [("agy", args)] * 2)
+        self.assertEqual(json.loads(settings.read_text()), {"permissions": {"deny": AGY_WORKER_DENIES}})
         for _ in range(9):
             self.m.tick()  # running: not started again
         self.assertEqual(len(self.h.started), 2)
@@ -1649,15 +1842,14 @@ class Common(Agents):
             with self.assertRaisesRegex(JobError, "none of the agents orchmcp knows was found here"):
                 self.m.delegate("x")
 
-    def test_the_tool_says_who_chooses(self):
-        def said():
-            return mcp.tools(self.m)[0]["inputSchema"]["properties"]["agent"]["description"]
-        self.assertIn("Default: dsh; name another only when", said())
+    def test_the_tool_lists_default_installed_agents_and_role_overrides(self):
+        def properties():
+            return mcp.tools(self.m)[0]["inputSchema"]["properties"]
+        self.assertEqual(properties()["agent"]["description"], "Default: dsh. Installed: dsh, codex.")
         self.cfg["worker"]["agent"] = ""
-        self.assertIn("pick one that suits the task", said())
-        self.assertNotIn("Default", said())
+        self.assertEqual(properties()["agent"]["description"], "Installed: dsh, codex.")
         self.cfg["roles"]["planner"]["agent"] = "codex"
-        self.assertIn("leave it out there: planner (codex)", said())
+        self.assertEqual(properties()["role"]["description"], "worker, planner (codex), reviewer")
 
     def test_dsh_settings_from_before_they_moved(self):
         p = self.dir / "old.toml"
@@ -1676,7 +1868,8 @@ class Common(Agents):
         self.cfg.update(agents=cfg["agents"], roles=cfg["roles"])
         _, cmd = self.start("mine", role="tester")
         self.assertTrue(cmd.startswith("my-pi --session-id "))
-        self.assertIn("Also: tester", json.dumps(mcp.tools(self.m)))
+        role = mcp.tools(self.m)[0]["inputSchema"]["properties"]["role"]
+        self.assertIn("tester", role["description"].split(", "))
 
     def test_an_agent_without_a_command_starts_its_kind(self):
         p = self.dir / "k.toml"

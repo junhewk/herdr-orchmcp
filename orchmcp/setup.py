@@ -28,6 +28,30 @@ LAUNCHER = Path(__file__).resolve().parents[1] / "bin" / "orchmcp"
 CODEX_VARS = ["HERDR_PANE_ID", "HERDR_WORKSPACE_ID", "HERDR_SOCKET_PATH", "SSH_AUTH_SOCK"]
 OLD_CODEX_VARS = CODEX_VARS[:3]  # what we wrote before other machines came in
 CALL_TIMEOUT_S = 1860  # `wait` may take 30 minutes; agy and Codex both stop calls at their own limit
+AGY_SKILL_MARKER = "<!-- orchmcp-managed -->"
+AGY_SKILL = f"""\
+---
+name: orchmcp
+description: Activate whenever delegating or orchestrating work via orchmcp MCP tools with coding agents (codex, claude, agy, pi, opencode, dsh, hermes) or remote herdr machines.
+---
+{AGY_SKILL_MARKER}
+
+```text
+delegate(task, agent?, role?, model?, effort?, files?, after?, cwd?, isolate?, diff?, share_conversation?, wait?, auto_close?, reuse?, machine?)
+wait(handles?, all?, timeout_s?, close?)
+reply(handle, text?, answers?)
+answer_prompt(handle, choice)
+status()
+result(handle, part?)
+cancel(handle)
+close(handles?)
+```
+- For one job, set `wait=True, auto_close=True`.
+- Set `close=True` on `wait` to collect and close.
+- Use `reuse=True` for sequential tasks.
+- Default to `share_conversation=False`.
+- Call `answer_prompt` only after the user explicitly confirms the choice for that exact prompt.
+"""
 
 
 def main() -> int:
@@ -143,17 +167,70 @@ def register_agy(link: Path) -> str:
             if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or timeout == 0:
                 entry["timeoutSeconds"] = CALL_TIMEOUT_S
                 _write(path, _dump_agy(data), _load_agy, old=text)
-                return f"agy: registered already; added timeoutSeconds {CALL_TIMEOUT_S} to its entry in {path}"
-            if timeout < 0 or timeout >= CALL_TIMEOUT_S:
-                return "agy: already registered"
-            return (f"agy: already registered in {path}, but timeoutSeconds is {timeout}: calls stop after {timeout} s "
-                    f"while `wait` may take 1800 s; raise it in {path}")
-        servers["orchmcp"] = agy_entry(link)
-        _write(path, _dump_agy(data), _load_agy, old=text)
+                message = f"agy: registered already; added timeoutSeconds {CALL_TIMEOUT_S} to its entry in {path}"
+            elif timeout < 0 or timeout >= CALL_TIMEOUT_S:
+                message = "agy: already registered"
+            else:
+                message = (f"agy: already registered in {path}, but timeoutSeconds is {timeout}: calls stop after {timeout} s "
+                           f"while `wait` may take 1800 s; raise it in {path}")
+        else:
+            servers["orchmcp"] = agy_entry(link)
+            _write(path, _dump_agy(data), _load_agy, old=text)
+            message = f"agy: registered in {path}"
     except (OSError, ValueError, AttributeError, RuntimeError) as e:
         snippet = _dump_agy({"mcpServers": {"orchmcp": agy_entry(link)}})
         return f"agy: could not edit {path}: {e}. Add this to it:\n{snippet}"
-    return f"agy: registered in {path}"
+    return f"{message}; {install_agy_skill()}; {ensure_agy_permissions()}"
+
+
+def install_agy_skill() -> str:
+    try:
+        path = (Path.home() / ".gemini" / "config" / "skills" / "orchmcp" / "SKILL.md").resolve()
+        old = ""
+        if path.exists():
+            old = path.read_text()
+            if AGY_SKILL_MARKER not in old.splitlines():
+                return "skill kept (custom)"
+            if old == AGY_SKILL:
+                return "skill up to date"
+        _write(path, AGY_SKILL, lambda _: None, old=old)
+    except (OSError, ValueError, RuntimeError) as e:
+        return f"skill skipped ({e})"
+    return "skill updated" if old else "skill installed"
+
+
+def ensure_agy_permissions() -> str:
+    try:
+        path = (Path.home() / ".gemini" / "antigravity-cli" / "settings.json").resolve()
+        if path.exists():
+            text = path.read_text()
+            data = _load_agy(text) if text.strip() else {}
+        else:
+            text, data = "", {}
+        if not isinstance(data, dict):
+            raise ValueError("top level is not an object")
+        permissions = data.setdefault("permissions", {})
+        if not isinstance(permissions, dict):
+            raise ValueError('"permissions" is not an object')
+        for key in ("deny", "allow", "ask"):
+            rules = permissions.get(key, [])
+            if not isinstance(rules, list) or not all(isinstance(rule, str) for rule in rules):
+                raise ValueError(f'"permissions.{key}" must be a list of strings')
+        if any(rule.strip().startswith(("mcp(orchmcp/", "mcp(orchmcp)")) for rule in permissions.get("deny", [])):
+            return "permissions skipped (orchmcp deny rule)"
+
+        changed = False
+        for key, rule in (("allow", "mcp(orchmcp/*)"), ("ask", "mcp(orchmcp/answer_prompt)")):
+            rules = permissions.setdefault(key, [])
+            if rule not in rules:
+                rules.append(rule)
+                changed = True
+        if not changed:
+            return "permissions up to date"
+        _write(path, _dump_agy(data), _load_agy, old=text)
+    except (OSError, ValueError, RuntimeError) as e:
+        return f"permissions skipped ({e})"
+    return "permissions updated"
 
 
 def _load_agy(text: str):

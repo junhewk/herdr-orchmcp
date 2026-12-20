@@ -26,7 +26,8 @@ from .machines import DROP_S, HAND_OVER_S, HAND_OVER_TRIES, UPDATE, JobError, Li
 
 LIVE = ("starting", "working", "blocked", "question", "done", "failed", "cancelled")  # may hold a pane
 RUNNING = ("queued", "starting", "working", "blocked")
-REPORTABLE = ("done", "failed", "cancelled", "question", "blocked")
+FINISHED = ("done", "failed", "cancelled")
+REPORTABLE = (*FINISHED, "question", "blocked")
 RESTING = ("failed", "cancelled")  # over, but the user may go on in the pane
 FOLLOWED = ("starting", "working", "blocked", "question", "done", *RESTING)
 # About a job on another machine: which one and how to reach it, whether it was offered to it and taken, why there is
@@ -126,9 +127,7 @@ class Dsh(workers.Worker):
 
     watch_blocked = False
     native_questions = True
-    ask = ("If you need a decision from the requester, ask with your ask_user_question tool; the requester answers it."
-           " Approval prompts being off in this session only means tool actions are not approved interactively;"
-           " it does not stop you from asking questions.")
+    ask = "If blocked on a choice, ask via ask_user_question (always allowed even with approvals off)."
 
     def __init__(self, manager: "Manager", spec: dict):
         super().__init__(manager.h, "dsh", spec)
@@ -184,6 +183,8 @@ class Manager:
         self.lock = threading.RLock()
         self.changed = threading.Condition(self.lock)
         self.waiters = 0
+        self._reusing: set[str] = set()
+        self._auto_closing: set[str] = set()
         self._workers: dict[str, workers.Worker] = {}
         self._report_workers: dict[str, workers.Worker] = {}
         self._links: dict[str, Link] = {}
@@ -200,7 +201,8 @@ class Manager:
                  after: list[str] | None = None, cwd: str | None = None, isolate: bool = False,
                  diff: str | None = None, share_conversation: bool | None = None, name: str | None = None,
                  agent: str | None = None, role: str | None = None, model: str | None = None,
-                 effort: str | None = None, machine: str | None = None) -> dict:
+                 effort: str | None = None, machine: str | None = None, auto_close: bool = False,
+                 reuse: str | bool | None = None) -> dict:
         if not (task or "").strip():
             raise JobError("task is empty")
         r = self._role(role)
@@ -222,11 +224,63 @@ class Manager:
             cwd = there["cwd"] if where else os.path.abspath(os.path.expanduser(cwd or self.parent.cwd))
             if not where and not os.path.isdir(cwd):
                 raise JobError(f"cwd does not exist: {cwd}")
-            self.seq += 1
-            return self.view(self._new(
-                f"w{self.seq}", str(uuid.uuid4()), who, task, context_notes, files, cwd, isolate, name, after=after, diff=diff or None,
-                machine=where, via=self._link(where).spec if where else None, share_conversation=r.get("share_conversation", self.cfg["context"]["share_conversation"])
-                if share_conversation is None else bool(share_conversation)))
+            target = self._reuse_target(reuse, who, cwd, where, isolate, after) if reuse else None
+            if target is None:
+                self.seq += 1
+                return self.view(self._new(
+                    f"w{self.seq}", str(uuid.uuid4()), who, task, context_notes, files, cwd, isolate, name,
+                    after=after, diff=diff or None, machine=where, via=self._link(where).spec if where else None,
+                    auto_close=bool(auto_close), share_conversation=r.get("share_conversation", self.cfg["context"]["share_conversation"])
+                    if share_conversation is None else bool(share_conversation)))
+            delta = self._delta_brief(target, task, context_notes, files, diff)
+            if not where:
+                return self._reuse_job(target, task, delta, auto_close)
+            # A remote reply takes the link lock before mirroring the job under the manager lock.
+            self._reusing.add(target["id"])
+        try:
+            return self._reuse_job(target, task, delta, auto_close)
+        finally:
+            with self.lock:
+                self._reusing.remove(target["id"])
+                self.changed.notify_all()
+
+    def _reuse_target(self, reuse: str | bool, who: dict, cwd: str, where: str | None, isolate: bool,
+                      after: list[str]) -> dict | None:
+        if not isinstance(reuse, (str, bool)):
+            raise JobError("reuse must be 'auto', a job handle, or a boolean")
+        explicit = isinstance(reuse, str) and reuse != "auto"
+        if who["role"] == "reviewer" or isolate or after:
+            if explicit:
+                raise JobError("reuse requires a non-reviewer job without isolate or after")
+            return None
+        candidates = [self._get(reuse)] if explicit else reversed(self.jobs.values())
+        dependencies = {dep for job in self.jobs.values() if job["status"] != "closed" for dep in job["after"]}
+        limit = int(self.cfg["worker"].get("max_reuses", 3))
+        agents = None
+        if not where:
+            try:
+                agents = self.h.agents()
+            except (HerdrError, OSError, ValueError):
+                agents = None
+        for j in candidates:
+            if (j["status"] == "done" and j["delivered"] and j["session"] and not j["isolate"]
+                    and j.get("reuses", 0) < limit and j["id"] not in dependencies
+                    and j["id"] not in self._reusing and j["id"] not in self._auto_closing
+                    and (j["cwd"], j["machine"]) == (cwd, where)
+                    and all(j[k] == who[k] for k in ("agent", "role", "model", "effort"))
+                    and (where or (j["pane"] and self.h.pane(j["pane"]) is not None
+                                   and ((agents or {}).get(j["pane"]) or {}).get("agent_status") not in ("working", "blocked")))):
+                return j
+        if explicit:
+            raise JobError(f"{reuse} is not an eligible worker to reuse")
+        return None
+
+    def _reuse_job(self, job: dict, task: str, delta: str, auto_close: bool) -> dict:
+        self.reply(job["id"], delta)
+        with self.lock:
+            job.update(task=task.strip(), reuses=job.get("reuses", 0) + 1, auto_close=bool(auto_close))
+            self._save()
+            return {**self.view(job), "reused": True}
 
     def _new(self, jid: str, uid: str, who: dict, task: str, notes: str, files: list | None, cwd: str, isolate: bool,
              name: str | None, **more) -> dict:
@@ -237,6 +291,7 @@ class Manager:
                 "diff": None, "share_conversation": False, **FAR,
                 "status": "queued", "pane": None, "tab": None, "session": None, "record": None, "socket": None,
                 "target": 1, "result": None, "question": None, "delivered": False, "error": None,
+                "auto_close": False, "reuses": 0,
                 "cancel_requested": False, "created": self.clock(), "started": None, "finished": None,
                 "brief": None, "missing_since": None, "asker": getattr(self.caller, "session", None) or self.parent.session_id, **more,
             }
@@ -248,7 +303,7 @@ class Manager:
             self.changed.notify_all()
             return job
 
-    def wait(self, ids: list[str] | None = None, all_: bool = False, timeout_s: float = 240) -> dict:
+    def wait(self, ids: list[str] | None = None, all_: bool = False, timeout_s: float = 600, close: bool = False) -> dict:
         deadline = self.clock() + max(0.0, float(timeout_s))
         with self.lock:
             sel = self._select(ids)
@@ -271,18 +326,27 @@ class Manager:
                 self._save()
                 for where in {j["machine"] for j in ready if j["machine"]}:
                     self._kick(where)
-                return {
-                    "ready": [self.view(j, full=True) for j in ready],
-                    "pending": [self.view(j) for j in sel if j not in ready and j["status"] not in ("closed",)],
-                }
+                ready_views = [self.view(j, full=True) for j in ready]
+                pending_views = [self.view(j) for j in sel if j not in ready and j["status"] != "closed"]
+                to_close = [j["id"] for j in ready if j["status"] in FINISHED and (close or j.get("auto_close"))]
+                self._auto_closing.update(to_close)
             finally:
                 self.waiters -= 1
+        if to_close:
+            try:
+                self.close(to_close)
+            finally:
+                with self.lock:
+                    self._auto_closing.difference_update(to_close)
+        return {"ready": ready_views, "pending": pending_views}
 
     def reply(self, jid: str, text: str, answers: list[str] | None = None) -> dict:
         if self._get(jid)["machine"]:
             return self._far(jid, "reply", text=text or "", answers=answers)
         with self.lock:
             job = self._get(jid)
+            if job["id"] in self._auto_closing:
+                raise JobError(f"{jid} is closing")
             st = job["status"]
             worker = self._worker(job)
             asked = st == "question" and not (job["question"] or {}).get("call")  # ended its turn to ask
@@ -439,10 +503,12 @@ class Manager:
                 sel = [self._get(i) for i in ids]
             else:
                 sel = [j for j in self.jobs.values()
-                       if j["status"] in ("done", "failed", "cancelled") and j["delivered"]]
+                       if j["status"] in FINISHED and j["delivered"]]
             closed, far, later = [], [], []
             for j in sel:
                 if j["status"] == "closed":
+                    continue
+                if j["id"] in self._auto_closing and (j["status"] not in FINISHED or not j["delivered"]):
                     continue
                 if j["sent"]:
                     far.append(j)
@@ -597,6 +663,8 @@ class Manager:
         if not job["sent"]:
             raise JobError(f"{jid} is {job['status']}" + (f" ({job['error']})" if job["error"] else "") + ("; wait for it first" if job["status"] in RUNNING else ""))
         if verb == "reply":
+            if job["id"] in self._auto_closing:
+                raise JobError(f"{jid} is closing")
             again = job.get("unsure") or {}  # no answer last time: if this is the same reply, let it be recognised there
             token = again["token"] if (again.get("text"), again.get("answers")) == (args["text"], args["answers"]) else uuid.uuid4().hex
             job["unsure"] = {"text": args["text"], "answers": args["answers"], "token": token}
@@ -768,6 +836,8 @@ class Manager:
     def _advance(self, job: dict) -> bool:
         """Start a queued job when its dependencies are done and a pane slot is free."""
         for d in job["after"]:
+            if d in self._reusing:
+                return False
             dep = self.jobs[d]
             ended = dep.get("ended_as") or dep["status"] if dep["status"] == "closed" else dep["status"]
             if ended in RESTING or (dep["status"] == "closed" and not dep["result"]):
@@ -951,19 +1021,21 @@ class Manager:
                     return True
                 question = None if worker.native_questions else workers.question_in(t.final)
                 gave_up = workers.gave_up(_clean_final(t.final))
-                files = []
-                for n in range(job["target"], t.n + 1):
-                    for f in (ts[n].files if n in ts else []):
-                        if f not in files:
-                            files.append(f)
+                turns = [ts[n] for n in range(job["target"], t.n + 1) if n in ts]
+                files = dict.fromkeys(f for turn in turns for f in turn.files)
+                result = {"turn": t.n, "final": _clean_final(t.final), "reason": "completed" if fine else t.reason,
+                          "model": t.model, "files": [_rel(f, job["cwd"]) for f in files],
+                          "tool_calls": sum(turn.tool_calls for turn in turns), "seconds": round(now - (job["started"] or now))}
+                in_tok = sum(turn.input_tokens for turn in turns)
+                cached_tok = sum(turn.cached_tokens for turn in turns)
+                out_tok = sum(turn.output_tokens for turn in turns)
+                if in_tok + out_tok > 0:
+                    result["tokens"] = {"input": in_tok, "cached": cached_tok, "output": out_tok, "total": in_tok + out_tok}
                 cancelled = job["cancel_requested"] and not fine
                 job.update(
                     status="cancelled" if cancelled else "question" if question else "done" if fine and not gave_up else "failed",
                     question={"turn": t.n, "questions": [{"question": question}]} if question else None,
-                    finished=now, delivered=False, cancel_requested=False,
-                    result={"turn": t.n, "final": _clean_final(t.final), "reason": "completed" if fine else t.reason, "model": t.model,
-                            "files": [_rel(f, job["cwd"]) for f in files], "tool_calls": sum(ts[n].tool_calls for n in range(job["target"], t.n + 1) if n in ts),
-                            "seconds": round(now - (job["started"] or now))},
+                    finished=now, delivered=False, cancel_requested=False, result=result,
                 )
                 return True
             return False
@@ -977,7 +1049,34 @@ class Manager:
         job.update(status="working", target=max(ts), delivered=False, started=self.clock(), finished=None, question=None)
         return True
 
+    def resolve_agy_pane(self, agents: dict | None = None) -> bool:
+        if self.parent.agent != "agy" or self.parent.pane or self.parent.name:
+            return False
+        if agents is None:
+            try:
+                agents = self.h.agents()
+            except (HerdrError, OSError):
+                return False
+        panes = [a for a in agents.values() if a.get("agent") == "agy"]
+        match = None
+        if sid := self.parent.session_id:
+            match = next((a for a in panes if a.get("agent_session") == sid), None)
+        if not match:
+            cwd = os.path.realpath(os.path.expanduser(self.parent.cwd))
+            match = next((a for a in panes if any(
+                os.path.realpath(os.path.expanduser(path)) == cwd
+                for path in (a.get("cwd"), a.get("foreground_cwd")) if path)), None)
+        if not match and len(panes) == 1:
+            match = panes[0]
+        if not match:
+            return False
+        self.parent.pane = match["pane_id"]
+        self.parent.workspace = match.get("workspace_id") or self.parent.workspace
+        return True
+
     def _maybe_wake(self, agents: dict) -> None:
+        if self.parent.agent == "agy" and not self.parent.pane:
+            self.resolve_agy_pane(agents)
         if not self.cfg["wake"]["enabled"] or not self.parent.pane:
             self.wake_due = None
             return
@@ -1021,7 +1120,7 @@ class Manager:
         self.wake_due = None
 
     def _reportable(self, job: dict) -> bool:
-        return (job["status"] in REPORTABLE or job["unseen"]) and not job["delivered"]
+        return (job["status"] in REPORTABLE or job["unseen"]) and not job["delivered"] and job["id"] not in self._reusing
 
     def _select(self, ids: list[str] | None) -> list[dict]:
         if ids:
@@ -1040,7 +1139,7 @@ class Manager:
     def _evict(self) -> bool:
         """Close the oldest collected, finished worker to free a pane slot."""
         idle = [j for j in self.jobs.values()
-                if j["status"] in ("done", "failed", "cancelled") and j["delivered"] and j["pane"] and not j["machine"]]
+                if j["status"] in FINISHED and j["delivered"] and j["pane"] and not j["machine"]]
         if not idle:
             return False
         j = min(idle, key=lambda j: j["finished"] or 0)
@@ -1060,6 +1159,8 @@ class Manager:
 
     def _place(self, cwd: str, env: dict) -> tuple[str, str]:
         """Up to per_tab workers per `orchmcp` tab in a 2x2 grid, then another tab."""
+        if self.parent.agent == "agy" and not self.parent.workspace:
+            self.resolve_agy_pane()
         per_tab = max(1, int(self.cfg["worker"]["per_tab"]))
         by_tab: dict[str, list[dict]] = {}
         for j in sorted(self.jobs.values(), key=lambda j: int(j["id"][1:])):
@@ -1106,10 +1207,28 @@ class Manager:
     def _tail(self, screen: str, n: int) -> str:
         return "\n".join([l for l in screen.splitlines() if l.strip()][-n:])
 
+    def _brief_diff(self, job: dict, ref: str) -> list[str]:
+        where = job["machine"]
+        cwd = self.parent.cwd if where else job["cwd"]
+        label = f"Uncommitted changes on {hostname()} (`git diff {ref}`)." if where else f"`git diff {ref}`"
+        return ["## Diff", label, "```diff", context.diff(cwd, ref, int(self.cfg["context"]["diff_chars"])), "```"]
+
+    def _delta_brief(self, target: dict, task: str, context_notes: str, files: list[str] | None,
+                     diff: str | None) -> str:
+        out = ["## Task", task.strip()]
+        if notes := (context_notes or "").strip():
+            out += ["", "## Context", notes]
+        if files:
+            out += ["", "## Files", *(f"- {f}" for f in files)]
+        if diff:
+            out += ["", *self._brief_diff(target, diff)]
+        out += ["", "Keep your final report concise. Include relevant files and checks."]
+        return "\n".join(out)
+
     def _given(self, job: dict) -> dict:
         """The parts of a brief that only the requester's own machine can write."""
         c, where = self.cfg["context"], job["machine"]
-        after, diff = [], []
+        after = []
         for d in job["after"]:
             dep = self.jobs[d]
             res = dep["result"] or {}
@@ -1122,46 +1241,42 @@ class Manager:
                         if dep["machine"] != where else []),
                       *([f"Its work is on branch {dep['branch']}, in {dep['cwd']}"] if dep["branch"] else []),
                       f"Changed files: {', '.join(res.get('files') or []) or 'none recorded'}", final]
-        if job["diff"]:
-            diff = [f"## Uncommitted changes on {hostname()}, the requester's machine (git diff {job['diff']}); your copy may lack them"
-                    if where else f"## Current uncommitted changes (git diff {job['diff']})", "```diff",
-                    context.diff(self.parent.cwd if where else job["cwd"], job["diff"], int(c["diff_chars"])), "```"]
+        diff = self._brief_diff(job, job["diff"]) if job["diff"] else []
         talk = context.conversation_digest(job.get("asker") or self.parent.session_id, int(c["conversation_chars"])) if job["share_conversation"] else ""
         return {"role": self.cfg["roles"][job["role"]].get("instructions"), "after": after, "diff": diff, "talk": talk}
 
     def _write_brief(self, job: dict) -> Path:
         worker, given = self._worker(job), job.get("given") or self._given(job)
-        role, on = given["role"], self.parent.machine
-        out = [f"[{workers.marker(job)}: delegated to you by a {self.parent.agent} session in {self.parent.cwd}{f' on {on}' if on else ''}]", "",
-               "## Task", job["task"]]
+        role, on, branch = given["role"], self.parent.machine, job["branch"]
+        out = [f"[{workers.marker(job)}]", "", "## Task", job["task"]]
         if job["context"].strip():
-            out += ["", "## Context from the requester", job["context"].strip()]
+            out += ["", "## Context", job["context"].strip()]
         if job["files"]:
-            out += ["", "## Files to look at", *context.describe_files(job["cwd"], job["files"])]
+            out += ["", "## Files", *context.describe_files(job["cwd"], job["files"])]
         if given["after"]:
-            out += ["", "## Results of earlier jobs this task builds on", *given["after"]]
-        if job["branch"]:
-            out += ["", "## Workspace",
-                    f"You are in a separate git worktree on branch {job['branch']}. Commit your work there when done."]
+            out += ["", "## Prior results", *given["after"]]
+        if branch or on:
+            out += ["", "## Workspace"]
+            if branch:
+                out.append("In a separate git worktree.")
+            if on:
+                out.append(f"Requester on {on} in {self.parent.cwd}. Their copy may differ.")
         if role:
-            out += ["", "## Your role", role.strip()]
-        out += ["", "## How to work and report",
-                f"- Work in {job['cwd']}; paths in the task are relative to it.",
-                *([f"- The requester is on another machine, {on}. Its copy of this project may differ from yours."] if on else []),
-                "- Do only this task. Other workers may be editing other parts of this project at the same time.",
-                "- Do not commit, push, or switch branches unless the task says to."
-                if not job["branch"] else "- Do not push or switch branches.",
+            out += ["", "## Role", role.strip()]
+        out += ["", "## Rules",
+                f"- cwd: {job['cwd']}. Edit only what the task needs. Other workers may run in parallel.",
+                f"- Commit on {branch}. Don't push/switch." if branch else "- Don't commit/push/switch branches.",
                 "- " + worker.ask, "- " + workers.GIVE_UP]
-        if not role:
-            out += ["- Verify your work (run tests or the code) where you can.",
-                    "- End with a short report as your final message: what you did, files changed, how you verified it,"
-                    " anything left open. Under 10 lines."]
-        out += ["- Your final message is passed back to the requester word for word.", *worker.report_note(job)]
+        if self.cfg["worker"].get("lean", True):
+            out.append("- Read only listed/needed files (targeted ranges/grep). Run only targeted checks.")
+            if not role:
+                out.append("- Your final message is passed back verbatim in <=5 lines (changes, files, check result)."
+                           " Skip preambles and code dumps.")
+        out += worker.report_note(job)
         if given["diff"]:
             out += ["", *given["diff"]]
         if given["talk"]:
-            out += ["", "## Recent requester conversation (background only; the Task above is what to do)", given["talk"]]
-        out += ["", f"Now do the task under ## Task."]
+            out += ["", "## Recent conversation (background only)", given["talk"]]
         self.brief_dir.mkdir(parents=True, exist_ok=True)
         path = self.brief_dir / f"{job['id']}.md"
         path.write_text("\n".join(out) + "\n")
@@ -1190,6 +1305,8 @@ class Manager:
         if res and (job["status"] in ("done", "cancelled", "closed") or job["status"] == "failed" and not job["error"]):
             v.update(turn=res["turn"], reason=res["reason"], model=res["model"], files=res["files"],
                      tool_calls=res["tool_calls"], seconds=res["seconds"])
+            if "tokens" in res:
+                v["tokens"] = res["tokens"].copy()
             if full:
                 cap = int(self.cfg["roles"].get(job.get("role"), {}).get("result_chars") or self.cfg["result"]["chars"])
                 final = res["final"] or "(the worker ended without a final message)"
@@ -1197,7 +1314,7 @@ class Manager:
         if job["status"] == "question" and job["question"]:
             v["questions"] = job["question"]["questions"]
         if job["status"] == "blocked":
-            v["screen"] = job.get("screen") or ""
+            v["screen"] = prompt.focused_excerpt(job.get("screen") or "")
         return v
 
     def _save(self) -> None:
@@ -1217,7 +1334,7 @@ class Manager:
         self.jobs = data.get("jobs") or {}
         for job in self.jobs.values():  # saved by a version that only knew dsh
             for k, v in {"uid": str(uuid.uuid4()), "agent": "dsh", "role": "worker", "read_only": False,
-                         "model": "", "effort": "", "record": None, **FAR}.items():
+                         "model": "", "effort": "", "record": None, "auto_close": False, "reuses": 0, **FAR}.items():
                 job.setdefault(k, v)
         self.woken = data.get("woken", "")
 

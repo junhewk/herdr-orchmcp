@@ -16,6 +16,7 @@ AGY_BRAIN = Path.home() / ".gemini" / "antigravity-cli" / "brain"
 _NOISE = re.compile(r"^\s*<(system-reminder|command-|local-command|task-notification|user-prompt-submit-hook|bash-)", re.I)
 # session ids go into glob patterns; anything else could escape the search tree.
 _SESSION_OK = re.compile(r"^[A-Za-z0-9_-]+$")
+_CODE_FENCE = re.compile(r"(?<!`)(`{3,})(?!`).*?\1`*", re.S)
 
 
 def _rows(path: Path):
@@ -95,7 +96,42 @@ def _agy_messages(path: Path) -> list[tuple[str, str]]:
     return msgs
 
 
-def conversation_digest(session_id: str | None, limit: int, per_message: int = 1500) -> str:
+def agy_workspace_cwd(session_id: str | None) -> str | None:
+    """Look for a workspace directory in an agy transcript when the server shares a process across workspaces."""
+    if not isinstance(session_id, str) or not _SESSION_OK.fullmatch(session_id):
+        return None
+    path = AGY_BRAIN / session_id / ".system_generated" / "logs" / "transcript_full.jsonl"
+    tool_cwd = None
+    try:
+        for row in _rows(path):
+            metadata = [row.get("metadata"), row.get("additional_metadata")]
+            content = row.get("content")
+            if row.get("type") == "USER_INPUT" and isinstance(content, str):
+                tail = content.rpartition("</USER_REQUEST>")[2]
+                if m := re.search(r"<ADDITIONAL_METADATA>(.*?)</ADDITIONAL_METADATA>", tail, re.S):
+                    metadata.extend((line.partition(": ")[2] or line).strip().strip("`\"'") for line in m[1].splitlines())
+            if cwd := _agy_directory(metadata):
+                return cwd
+            if tool_cwd is None:
+                tool_cwd = _agy_directory(row.get("tool_calls"))
+    except (OSError, ValueError, RecursionError):
+        pass
+    return tool_cwd
+
+
+def _agy_directory(value) -> str | None:
+    if isinstance(value, str):
+        return value if os.path.isabs(value) and os.path.isdir(value) else None
+    if isinstance(value, dict):
+        value = list(value.values())
+    if isinstance(value, list):
+        for child in value:
+            if cwd := _agy_directory(child):
+                return cwd
+    return None
+
+
+def conversation_digest(session_id: str | None, limit: int, per_message: int = 400) -> str:
     """Recent user and assistant text from a Claude Code, Codex or agy transcript, newest last, about `limit` chars.
 
     Tool calls, tool output and thinking are left out: the worker gets what was said and decided,
@@ -118,6 +154,7 @@ def conversation_digest(session_id: str | None, limit: int, per_message: int = 1
         text = text.strip()
         if not text or _NOISE.match(text):
             continue
+        text = re.sub(r"\r?\n(?:[ \t]*\r?\n)+", "\n", _CODE_FENCE.sub("[code]", text))
         if len(text) > per_message:
             text = text[:per_message] + " […]"
         msgs.append(role + ": " + text)
@@ -153,6 +190,12 @@ def diff(cwd: str, ref: str, limit: int) -> str:
         return f"(git diff unavailable: {e})"
     if len(text) > limit:
         text = text[:limit] + f"\n[… diff cut at {limit} chars; run `git diff {ref}` for the rest]"
+        try:
+            stat = git(cwd, "diff", "--stat", ref).strip()
+        except (RuntimeError, OSError, subprocess.TimeoutExpired):
+            stat = ""
+        if stat:
+            text = f"{stat}\n\n{text}"
     if untracked:
         text += "\nUntracked files: " + ", ".join(untracked[:50])
     return text.strip() or "(no changes)"
@@ -162,6 +205,10 @@ def describe_files(cwd: str, files: list[str]) -> list[str]:
     out = []
     for f in files:
         p = Path(cwd) / os.path.expanduser(f)
+        if (m := re.fullmatch(r"(.+):\d+(?:-\d+)?", f)) and not p.exists():
+            base = Path(cwd) / os.path.expanduser(m[1])
+            if base.is_file():
+                p = base
         if p.is_file():
             try:
                 with p.open(errors="replace") as fh:

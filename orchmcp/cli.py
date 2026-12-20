@@ -25,6 +25,15 @@ def load_sessions(all_: bool = False) -> list[dict]:
     return out
 
 
+def _fmt_tokens(tok: dict | None) -> str:
+    total = (tok or {}).get("total") or 0
+    if total <= 0:
+        return ""
+    if total < 1000:
+        return str(total)
+    return f"{total / 1000:.1f}".removesuffix(".0") + "k"
+
+
 def render(sessions: list[dict]) -> str:
     if not sessions:
         return "No orchmcp jobs."
@@ -33,6 +42,7 @@ def render(sessions: list[dict]) -> str:
     for s in sessions:
         par = s["parent"]
         lines.append(f"{par.get('agent', 'agent')} {par.get('pane') or ''} {par.get('cwd', '')}{' on ' + par['machine'] if par.get('machine') else ''}  [{s['key'][:8]}]")
+        total_tokens = cached_tokens = 0
         for j in sorted(s["jobs"], key=lambda j: int(j["id"][1:])):
             res = j.get("result") or {}
             age = ""
@@ -48,9 +58,17 @@ def render(sessions: list[dict]) -> str:
                 extra = "! answer the prompt in its pane"
             if j.get("error") and j["status"] in ("failed", "cancelled"):
                 extra = j["error"].splitlines()[0][:70]
+            tokens = res.get("tokens")
+            if count := _fmt_tokens(tokens):
+                total_tokens += tokens["total"]
+                cached_tokens += tokens.get("cached") or 0
+                extra = f"{extra}  {count} tok" if extra else f"{count} tok"
             mark = "" if j.get("delivered") or j["status"] not in ("done", "failed", "question", "blocked") else " *"
             lines.append(f"  {j['id']:<4} {j['status'] + mark:<11} {j.get('pane') or '-':<9} {age:>6}  "
                          f"{' '.join(x for x in (j.get('agent', 'dsh'), j.get('role')) if x and x != 'worker') + ('@' + j['machine'] if j.get('machine') else ''):<16} {j['task'].splitlines()[0][:50]:<50}  {extra}")
+        if total := _fmt_tokens({"total": total_tokens}):
+            cached = _fmt_tokens({"total": cached_tokens})
+            lines.append(f"  total: {total} tok" + (f" (cached: {cached})" if cached else ""))
         lines.append("")
     lines.append("* = not yet collected by the requester")
     return "\n".join(lines)

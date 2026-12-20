@@ -166,6 +166,13 @@ class Turn:
     calls: list[str] = field(default_factory=list)
     started_at: float | None = None
     ended_at: float | None = None
+    input_tokens: int = 0
+    cached_tokens: int = 0
+    output_tokens: int = 0
+
+    @property
+    def total_tokens(self) -> int:
+        return self.input_tokens + self.output_tokens
 
 
 def turns(events: list[dict]) -> dict[int, Turn]:
@@ -183,22 +190,28 @@ def turns(events: list[dict]) -> dict[int, Turn]:
         if kind == "turn/start":
             current = turn(d.get("turn", 0))
             current.started_at = e.get("time")
-        elif kind == "turn/end":
-            t = turn(d.get("turn", 0))
-            t.ended = True
-            t.reason = (d.get("reason") or {}).get("kind")
-            t.ended_at = e.get("time")
         elif kind == "user/message":
             if current and (d.get("source") or {}).get("kind") == "user" and not current.prompt:
                 current.prompt = _text(d.get("content"))
-        elif kind == "assistant/message":
+        elif kind in ("assistant/message", "turn/end"):
             t = turn(d.get("turn", current.n if current else 0))
-            msg = d.get("message") or {}
-            text = _text(msg.get("content"))
-            if text:
-                t.final = text
-                t.texts.append(text)
-            t.model = (msg.get("source") or {}).get("model") or t.model
+            msg = d.get("message")
+            if not isinstance(msg, dict):
+                msg = {}
+            if kind == "turn/end":
+                t.ended = True
+                t.reason = (d.get("reason") or {}).get("kind")
+                t.ended_at = e.get("time")
+            else:
+                text = _text(msg.get("content"))
+                if text:
+                    t.final = text
+                    t.texts.append(text)
+                t.model = (msg.get("source") or {}).get("model") or t.model
+            usage = d.get("usage") or msg.get("usage") or e.get("usage")
+            t.input_tokens += _token_count(usage, "input_tokens", "inputTokens")
+            t.cached_tokens += _token_count(usage, "cached_tokens", "cache_read_input_tokens", "cachedInputTokens")
+            t.output_tokens += _token_count(usage, "output_tokens", "outputTokens")
         elif kind == "tool/call":
             t = turn(d.get("turn", current.n if current else 0))
             t.tool_calls += 1
@@ -235,6 +248,15 @@ def _text(content) -> str:
         return content.strip()
     parts = [b.get("text", "") for b in content or [] if isinstance(b, dict) and b.get("type") == "text"]
     return "\n".join(p for p in parts if p).strip()
+
+
+def _token_count(usage, *keys: str) -> int:
+    if isinstance(usage, dict):
+        for key in keys:
+            value = usage.get(key)
+            if type(value) is int:
+                return value
+    return 0
 
 
 def _json(s) -> dict:

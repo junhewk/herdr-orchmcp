@@ -1,4 +1,4 @@
-# orchmcp v0.7 — one-page spec
+# orchmcp v0.7.4 — one-page spec
 
 ## Goal
 
@@ -11,12 +11,12 @@ results, no screen reading, and no CLI output to parse.
 
 - No headless workers: every worker is an interactive session you can watch or take over.
 - No scheduler: the main agent decides what runs, or asks a planner. `after` covers ordering between jobs.
-- No nesting: orchmcp has no tools inside its own workers (`ORCHMCP_JOB`; for Codex passed with `-c`, as it hides the environment).
+- No nesting. The MCP server refuses tool calls from workers marked with `ORCHMCP_JOB`.
 - No deciding prompts that are the user's (trust, permissions). `answer_prompt` only passes on what the user chose.
 - No automatic merging of `isolate` worktrees.
 - No copying of files between machines: that is git's job.
 
-## Facts this rests on (verified 2026-12-19, herdr 0.9.5, dsh-tui 0.21.3, dsh-core 0.3.0-rc.2)
+## Facts this rests on (herdr 0.9.5, dsh-tui 0.21.3, dsh-core 0.3.0-rc.2)
 
 | Fact | Consequence |
 |---|---|
@@ -26,10 +26,11 @@ results, no screen reading, and no CLI output to parse.
 | The session log `session.v4.jsonl.zstd` is written per event and readable live | Completion = `turn/end`; final answer = the last assistant text of the turn; files = edit/write/apply_patch calls |
 | Questions are `ask_user_question` tool calls with structured options; herdr shows `blocked` | Questions reach the main agent with their options. Answers are keys in the dialog: arrows for an option, the custom row for free text. Typed text on an option row is recorded as that option plus the text, so it isn't used |
 | agy (1.6.1) marks the selected option with a plain `>` and wraps long options back to the first column | `>` counts only above agy's `↑/↓ Navigate` line, and its numbered options must count up from 1; `same` keeps every other `>`, as in `cat a > b`. It compares the whole screen, as agy wraps a long `───` line of a command to the first column, where it looks like the edge of the prompt. Only what agents animate is ignored: agy's status bar, a blinking `●`, counters above the prompt |
-| agy passes its whole environment to MCP servers, names itself `antigravity-client`, and sends `antigravity.google/root_conversation_id` in `_meta` with each call | Pane and `ORCHMCP_JOB` need no setup; the digest comes from its transcript. Only `agy --server` has a server's environment instead of the pane's |
+| agy names itself `antigravity-client` and sends `antigravity.google/root_conversation_id` or `antigravity.google/conversation_id` in `_meta` | The conversation ID locates the transcript. A dedicated MCP process gets the pane from its environment |
+| `agy --server` can start MCP outside the requesting pane | orchmcp takes the folder from `cwd` or the transcript when available, then resolves the pane and workspace through `herdr agent list` by session ID, folder or the sole agy pane |
 | agy stops an MCP call after 180 s unless the server's entry has `timeoutSeconds`, which `agy mcp add` can't write | Setup edits `~/.gemini/config/mcp_config.json` itself |
-| agy's `--mode plan` edits files when told to; `permissions.deny` `write_file(*)` stops its edit tools, not its shell | Planner and reviewer get that rule through `--settings`, for their session only, on top of the rules the user has saved. These can hold secrets, so they go into a 0600 file next to the brief, not on the command line |
-| agy's `--mode accept-edits` asks before every command | Workers get `--mode auto` |
+| agy's `--mode plan` can edit files. `permissions.deny` `write_file(*)` blocks its edit tools | Planner and reviewer get that rule through `--settings`. The shell stays on |
+| agy's `--mode accept-edits` asks before every command | Workers default to `--mode auto --no-server` |
 | In a narrow pane agy's prompts wrap, and herdr's rules for them no longer match: it reports agy as idle | When herdr calls agy idle, orchmcp looks for agy's `↑/↓ Navigate` line itself, and a worker showing it is `blocked`. Text goes into an agy pane (wake-up, follow-up) only while its input box is on the screen, as Enter in a prompt would answer it |
 | Claude Code and Codex mark the selected option with `❯` or `›`. Claude Code's folder prompt has no numbers and starts on "No, exit"; Codex's have numbers | `answer_prompt` takes an option's whole text, or the number shown. It moves the cursor, and presses Enter only once the screen shows it there. If the screen isn't the one the requester was shown, nothing is sent |
 | dsh keeps the default model in a profile. The `dsh-tui` launcher only opens its own; `dsh --profile <name>` opens any | For dsh, `model` is a profile that has dsh-tui's bundle. A job with one starts as `dsh --profile <name> -- "<brief>"` |
@@ -55,6 +56,8 @@ results, no screen reading, and no CLI output to parse.
 - Herdr shows Hermes idle while it works, so its state never ends a turn there. An interrupted turn that nobody recorded ends after 8 s of idle.
 - A report-file agent that is idle with an unchanged screen for 45 s and no report fails the job.
 - A turn that ended in an error while herdr still shows the agent working is being retried: keep waiting.
+- agy workers get a private `0600` settings file next to the brief by default. It merges permission rules and denies `mcp(orchmcp/*)`, `ask_question(*)`, `invoke_subagent(*)`, `run_workflow(*)` and `swarm(*)`.
+- Claude Code workers disallow `AskUserQuestion`, `EnterPlanMode` and `Agent` by default. Codex workers disable the registered `orchmcp` MCP server with `-c mcp_servers.orchmcp.enabled=false`.
 - No agent is the default unless the user sets one (`[worker]` `agent`) or only one is installed; otherwise `delegate` without `agent` fails and lists the installed ones.
 - `agent`, `model` and `effort` come from the call, then the role, then `[agents.<name>]`. A role's model is not used when the call names another agent.
 
@@ -78,16 +81,38 @@ Manager on that machine, started as `ssh <target> orchmcp host`; here it is only
 - **Roles** (instructions, read-only, which agent) come from the requester's settings; agents, their arguments and `max_live` from the machine that runs the job.
 - **Locks:** a Link's before a Manager's, never the other way round.
 
+## Tools
+
+MCP schemas and briefs are compact. With `[worker]` `lean = true`, the brief asks for targeted reads and
+checks and a short report. `files` accepts `path:start-end` hints. A cut patch gets a `git diff --stat`
+header. Conversation digests are opt-in (`share_conversation = false`).
+
+- `delegate` returns a handle. With `wait=true`, it collects in the same call. `auto_close=true` closes the finished pane on collection.
+- `reuse="auto"` sends a short follow-up brief to the latest eligible worker or starts one if none
+  qualifies. A handle selects a specific worker. Reuse needs an open, collected worker with matching
+  agent, role, model, effort, folder and machine. Workers in `isolate` worktrees or with open `after`
+  dependents are ineligible. Reviewer jobs and calls with `isolate` or `after` need fresh workers.
+  `[worker]` `max_reuses` defaults to 3.
+- `wait(close=true)` closes finished panes as it collects them. The default timeout is 600 s, capped at 1800 s. The default report cap is 1200 characters. `result` gives the full report.
+
 ## Data model
 
-One Manager per MCP server process (= one requester session). Its state is saved in
+An MCP server normally has one Manager. An agy MCP process without a pane ID has one Manager per
+conversation, keyed by the root conversation ID when available. Each Manager saves state in
 `~/.local/state/orchmcp/sessions/<session>.json`, and a restarted server reloads it.
 
-Job: `id` (w1…), `uid`, `agent`, `role`, `read_only`, `model`, `effort`, `task`, `context`, `files`, `after`, `cwd`, `branch?`, `status`, `pane`, `tab`,
-`session`, `machine?`, `via?`, `offered`, `sent`, `away?`, `drop`, `news`, `unseen`, `record?`, `socket?`, `reports?`, `target` (the turn being awaited), `result` {turn, final, reason, model, files,
-tool_calls, seconds}, `question` {call, questions}, `delivered`, `error`, `brief`.
+Job fields include `id` (w1…), `uid`, `agent`, `role`, `read_only`, `model`, `effort`, `task`, `context`,
+`files`, `after`, `cwd`, `isolate`, `branch?`, `diff?`, `share_conversation`, `auto_close`, `reuses`,
+`status`, `pane`, `tab`, `session`, `machine?`, `via?`, `offered`, `sent`, `away?`, `drop`, `news`,
+`unseen`, `record?`, `socket?`, `reports?`, `target` (the turn being awaited), `result` {turn, final,
+reason, model, files, tool_calls, seconds, tokens?}, `question` {call, questions}, `delivered`, `error`, `brief`.
 
-Status: `queued → starting → working ⇄ question → done → (reply) working … → closed`. `starting` and
+When session records report usage, `result.tokens` holds `input`, `cached`, `output` and `total`
+(input plus output) for the reported turn range. `wait` shows the job's token total. `orchmcp status`
+and `watch` show token counts per job and sum the latest results for each requester session,
+including a cached subtotal when recorded.
+
+Status follows `queued → starting → working ⇄ question → done → (reply or reuse) working … → closed`. `starting` and
 `working` become `blocked` while the agent shows a prompt for the user. A job can also end `failed`
 (start timeout, pane closed, worker exited, dependency failed, or its turn ended in an error or with
 `FAILED:`, after which `reply`, or the user in the pane, can continue it) or `cancelled`. Cancelling a
@@ -97,8 +122,11 @@ job that is still starting closes its pane.
 
 `herdr plugin install` runs `orchmcp setup` as its build step. Herdr builds every update in a new
 directory and later deletes the old one, so agy, Claude Code and Codex are registered with `~/.local/bin/orchmcp`, a
-link that setup moves. Setup adds what is missing and changes nothing else: an existing `orchmcp`
-registration or a file of that name that isn't ours stays as it is.
+link that setup moves.
+
+Setup installs the managed `~/.gemini/config/skills/orchmcp/SKILL.md` for agy to load the short tool
+reference when needed. In `~/.gemini/antigravity-cli/settings.json` it adds `mcp(orchmcp/*)` to `allow`
+and `mcp(orchmcp/answer_prompt)` to `ask`. Existing orchmcp deny rules take precedence.
 
 ## Monitor (every 1.5 s, while any job is open)
 
@@ -125,4 +153,5 @@ registration or a file of that name that isn't ours stays as it is.
 - v0.7.1: for dsh, `model` chooses the profile; machines tell each other which they have. The dsh plugin of v0.3 (dsh-orchmcp) is gone: typed answers and the session log do. Run on a Mac (macOS 27, Python 3.9.6): the unit tests, jobs there with Claude Code, Codex and Hermes, and dsh jobs on a Linux machine with a profile, a question answered by typing, and a follow-up.
 - v0.7.2: `answer_prompt`. Claude Code's folder prompt accepted on Linux, on a Mac, and from the Mac on the Linux machine, and declined on Linux; a command allowed in Claude Code and in Codex.
 - v0.7.3 (2026-12-20): agy 1.6.1. As main agent: it delegates, is woken, collects, its digest reaches the worker, one `wait` lasts 3 min 20 s, and a wake-up leaves a permission prompt it shows untouched. As worker: task with a background command, follow-up, question, answer, cancel, continue, a declined command. Planner and reviewer could not edit. Folder prompt declined in a wide and in a narrow pane. Setup registers it in an empty config file, and agy keeps the entry. With it, `answer_prompt` again in Claude Code, whose hint line changes with the option, and in Codex: a command declined in each.
-- 209 unit tests: `python3 -m unittest tests.test_jobs tests.test_workers tests.test_machines`.
+- v0.7.4 (2026-12-20): token-efficient MCP schemas, briefs and caps, single-call `delegate(wait, auto_close, reuse)` and `wait(close)`, per-job/session token accounting, worker guardrails (Codex disables `orchmcp` MCP; agy runs `--no-server` with private 0600 settings; Claude disallows `Agent`), and full agy orchestration (`agy --server` per-conversation isolation + `herdr agent list` pane/workspace resolution, managed agy skill, safe permission setup).
+- 244 unit tests: `python3 -m unittest tests.test_jobs tests.test_workers tests.test_machines`.

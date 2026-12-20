@@ -1,6 +1,6 @@
 id = "orchmcp"
 name = "orchmcp"
-version = "0.7.3"
+version = "0.7.4"
 min_herdr_version = "0.9.5"
 description = "agy, Claude Code and Codex delegate to other coding agents (agy, Claude Code, Codex, pi, OpenCode, Hermes, dsh-tui, ...) in visible herdr panes, over MCP."
 platforms = ["linux", "macos"]
