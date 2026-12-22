@@ -131,21 +131,6 @@ def excerpt(screen: str) -> str:
     return "\n".join(l for l in (screen or "").splitlines() if l.strip())
 
 
-def focused_excerpt(screen: str, max_lines: int = 24) -> str:
-    """Show the prompt and its options with a bounded amount of screen text."""
-    if max_lines <= 0:
-        return ""
-    lines = (screen or "").splitlines()
-    start = _prompt_at(lines)
-    if start is None:
-        at = _cursor_at(lines)
-        if at is None:
-            at = _footer_at(lines)
-        start = max(0, at - 8) if at is not None else 0
-    shown = [line for line in lines[start:] if line.strip()]
-    return "\n".join(shown[-max_lines:])
-
-
 def _cursor_at(lines: list[str]) -> int | None:
     """The line `menu` takes as the cursor: its last marked line."""
     return max((i for i, l in enumerate(lines)

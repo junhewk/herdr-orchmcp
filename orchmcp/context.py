@@ -16,7 +16,6 @@ AGY_BRAIN = Path.home() / ".gemini" / "antigravity-cli" / "brain"
 _NOISE = re.compile(r"^\s*<(system-reminder|command-|local-command|task-notification|user-prompt-submit-hook|bash-)", re.I)
 # session ids go into glob patterns; anything else could escape the search tree.
 _SESSION_OK = re.compile(r"^[A-Za-z0-9_-]+$")
-_CODE_FENCE = re.compile(r"(?<!`)(`{3,})(?!`).*?\1`*", re.S)
 
 
 def _rows(path: Path):
@@ -131,8 +130,10 @@ def _agy_directory(value) -> str | None:
     return None
 
 
-def conversation_digest(session_id: str | None, limit: int, per_message: int = 400) -> str:
-    """Recent user and assistant text from a Claude Code, Codex or agy transcript, newest last, about `limit` chars.
+def conversation_digest(session_id: str | None, limit: int) -> str:
+    """Recent user and assistant text from a Claude Code, Codex or agy transcript, newest last, going back about `limit` chars.
+
+    Messages are whole; older ones that don't fit are left out, which the digest says.
 
     Tool calls, tool output and thinking are left out: the worker gets what was said and decided,
     not what was read.
@@ -154,9 +155,6 @@ def conversation_digest(session_id: str | None, limit: int, per_message: int = 4
         text = text.strip()
         if not text or _NOISE.match(text):
             continue
-        text = re.sub(r"\r?\n(?:[ \t]*\r?\n)+", "\n", _CODE_FENCE.sub("[code]", text))
-        if len(text) > per_message:
-            text = text[:per_message] + " […]"
         msgs.append(role + ": " + text)
     out: list[str] = []
     used = 0
@@ -165,6 +163,8 @@ def conversation_digest(session_id: str | None, limit: int, per_message: int = 4
             break
         out.append(m)
         used += len(m) + 2
+    if len(out) < len(msgs):
+        out.append(f"[{len(msgs) - len(out)} earlier messages left out]")
     return "\n\n".join(reversed(out))
 
 
@@ -182,13 +182,13 @@ def git_root(cwd: str) -> str | None:
         return None
 
 
-def diff(cwd: str, ref: str, limit: int) -> str:
+def diff(cwd: str, ref: str, limit: int = 0) -> str:
     try:
         text = git(cwd, "diff", ref)
         untracked = git(cwd, "ls-files", "--others", "--exclude-standard").split()
     except (RuntimeError, OSError) as e:
         return f"(git diff unavailable: {e})"
-    if len(text) > limit:
+    if 0 < limit < len(text):
         text = text[:limit] + f"\n[… diff cut at {limit} chars; run `git diff {ref}` for the rest]"
         try:
             stat = git(cwd, "diff", "--stat", ref).strip()
@@ -197,7 +197,7 @@ def diff(cwd: str, ref: str, limit: int) -> str:
         if stat:
             text = f"{stat}\n\n{text}"
     if untracked:
-        text += "\nUntracked files: " + ", ".join(untracked[:50])
+        text += "\nUntracked files: " + ", ".join(untracked)
     return text.strip() or "(no changes)"
 
 

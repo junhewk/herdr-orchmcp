@@ -36,14 +36,14 @@ DEFAULTS: dict = {
         "opencode": {"read_only_args": ["--agent", "plan"]},
         "pi": {"read_only_args": ["--exclude-tools", "edit,write"]},
     },
-    # Per role: agent, machine, model, effort (empty: the worker's), read_only, share_conversation, result_chars (cap on
-    # what `wait` returns), instructions. Add your own the same way.
+    # Per role: agent, machine, model, effort (empty: the worker's), read_only, share_conversation, result_chars (as
+    # [result] chars, for this role), instructions. Add your own the same way.
     "roles": {
         "worker": {},
-        "planner": {"read_only": True, "result_chars": 2500, "instructions": (
+        "planner": {"read_only": True, "instructions": (
             "Plan the requested work in read-only mode. Give concise numbered steps as `file: change + check`. "
-            "Include essential constraints and mark dependencies and parallel steps. Limit the plan to 15 lines. Skip prose essays.")},
-        "reviewer": {"read_only": True, "share_conversation": False, "result_chars": 2500, "instructions": (
+            "Include essential constraints and mark dependencies and parallel steps. Skip prose essays.")},
+        "reviewer": {"read_only": True, "share_conversation": False, "instructions": (
             "You are the reviewer. Stay read-only. If no diff is given, run `git status` and `git diff`. "
             "Report real bugs only as `file:line - issue -> fix`. Add a one-line check summary. "
             "End with `VERDICT: approve` or `VERDICT: changes needed`.")},
@@ -54,14 +54,15 @@ DEFAULTS: dict = {
     "context": {
         # Hand workers a digest of the requester's recent conversation.
         "share_conversation": False,
+        # How far back the digest goes. Messages in it are whole.
         "conversation_chars": 1500,
-        "diff_chars": 4000,
-        # Cap on each dependency result copied into a brief.
-        "dependency_chars": 2000,
+        # Caps on the patch and on each dependency result copied into a brief. 0: none, they are passed on whole.
+        "diff_chars": 0,
+        "dependency_chars": 0,
     },
     "result": {
-        # Cap on the final message `wait` returns; `result` gives the rest.
-        "chars": 1200,
+        # Cap on the final message `wait` returns. 0: none, it is passed on whole.
+        "chars": 0,
     },
     "wake": {
         # Prompt the requester's pane (herdr agent prompt) when results arrive and nobody is waiting.

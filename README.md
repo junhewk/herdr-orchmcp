@@ -119,7 +119,7 @@ and types its answers into dsh-tui's question dialog.
 
 | `role` | Gets | Returns |
 |---|---|---|
-| `worker` (default) | the task, and permission to change files | a short report |
+| `worker` (default) | the task, and permission to change files | a report: changes, files, checks |
 | `planner` | no edits | the approach, and steps written so that each can be delegated as it is |
 | `reviewer` | read-only, with the conversation digest off by default | findings with file and line, then `VERDICT: approve` or `VERDICT: changes needed` |
 
@@ -153,7 +153,7 @@ laptop:   agy / Claude Code / Codex ─▶ orchmcp ─▶ panes on the laptop
 3. Check them: `orchmcp machines`
 
    ```
-   workbox: ready; orchmcp 0.7.4; agents: claude, codex, opencode
+   workbox: ready; orchmcp 0.7.5; agents: claude, codex, opencode
    ```
 
 Then ask for it (*"on workbox"*), or give a role a home of its own: `[roles.reviewer]` `machine = "workbox"`.
@@ -200,7 +200,7 @@ Settings are in `~/.config/orchmcp/config.toml`. Every key is optional;
 
 | Section | Sets |
 |---|---|
-| `[worker]` | the default agent, short briefs, the reuse limit, how many panes may be open at once, the start timeout |
+| `[worker]` | the default agent, targeted briefs, the reuse limit, how many panes may be open at once, the start timeout |
 | `[agents.<name>]` | an agent's command, arguments, model and effort, or an agent of your own |
 | `[roles.<name>]` | who plays a role, where, on which model, and its instructions |
 | `[machines.<name>]` | machines that aren't saved in herdr |
@@ -211,18 +211,19 @@ Settings are in `~/.config/orchmcp/config.toml`. Every key is optional;
 
 **Into the worker.** orchmcp builds the brief without using the main agent's tokens. It becomes the worker's
 first prompt, so it's visible in the pane. The brief starts with the task and the main agent's notes.
-With `[worker]` `lean = true` (the default), it asks for targeted reads and checks and a short report.
+With `[worker]` `lean = true` (the default), it asks for targeted reads and checks and a report without preambles.
 
 - `files` lists paths with line counts. Use `path:start-end` to point the worker to a line range.
-- `after` adds the final reports of earlier jobs, up to 2000 characters each.
-- An optional `git diff <ref>` gets a `--stat` header when the patch is cut at the 4000-character cap.
+- `after` adds the final reports of earlier jobs, whole.
+- An optional `git diff <ref>` adds the whole patch. If you set `diff_chars` and it is cut, it gets a `--stat` header.
 - The optional digest comes from recent user and assistant messages in the agy, Claude Code or Codex
-  transcript. It is off by default (`share_conversation = false`).
+  transcript. It is off by default (`share_conversation = false`). `conversation_chars` sets how far back it
+  goes; the messages in it are whole.
 
 **Back to the main agent.** The worker's final message comes with a short line of metadata. One that starts with
 `QUESTION:` comes back as a question, and one that starts with `FAILED:` as a failed job, which also stops the jobs
 waiting for it. A turn that ends in an error, such as a usage limit, counts as failed too. `reply` can continue
-either. Long messages are cut at 1200 characters by default, or 2500 for planners and reviewers.
+either. Messages are passed on whole, unless you set a cap (`[result]` `chars`, or `result_chars` for a role).
 `result` has the full message, the turn's steps or the screen.
 
 **In between.** Each agent already keeps a record of its session: a transcript, a log or a database. orchmcp follows

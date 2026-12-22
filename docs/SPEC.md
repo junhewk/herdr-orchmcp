@@ -1,4 +1,4 @@
-# orchmcp v0.7.4 — one-page spec
+# orchmcp v0.7.5 — one-page spec
 
 ## Goal
 
@@ -84,7 +84,7 @@ Manager on that machine, started as `ssh <target> orchmcp host`; here it is only
 ## Tools
 
 MCP schemas and briefs are compact. With `[worker]` `lean = true`, the brief asks for targeted reads and
-checks and a short report. `files` accepts `path:start-end` hints. A cut patch gets a `git diff --stat`
+checks and a report without preambles. `files` accepts `path:start-end` hints. A cut patch gets a `git diff --stat`
 header. Conversation digests are opt-in (`share_conversation = false`).
 
 - `delegate` returns a handle. With `wait=true`, it collects in the same call. `auto_close=true` closes the finished pane on collection.
@@ -93,7 +93,7 @@ header. Conversation digests are opt-in (`share_conversation = false`).
   agent, role, model, effort, folder and machine. Workers in `isolate` worktrees or with open `after`
   dependents are ineligible. Reviewer jobs and calls with `isolate` or `after` need fresh workers.
   `[worker]` `max_reuses` defaults to 3.
-- `wait(close=true)` closes finished panes as it collects them. The default timeout is 600 s, capped at 1800 s. The default report cap is 1200 characters. `result` gives the full report.
+- `wait(close=true)` closes finished panes as it collects them. The default timeout is 600 s, capped at 1800 s. Reports, `after` results, diffs and blocked screens are passed on whole. `chars`, `result_chars`, `dependency_chars` and `diff_chars` are caps only if the user sets them.
 
 ## Data model
 
@@ -154,4 +154,5 @@ and `mcp(orchmcp/answer_prompt)` to `ask`. Existing orchmcp deny rules take prec
 - v0.7.2: `answer_prompt`. Claude Code's folder prompt accepted on Linux, on a Mac, and from the Mac on the Linux machine, and declined on Linux; a command allowed in Claude Code and in Codex.
 - v0.7.3 (2026-12-20): agy 1.6.1. As main agent: it delegates, is woken, collects, its digest reaches the worker, one `wait` lasts 3 min 20 s, and a wake-up leaves a permission prompt it shows untouched. As worker: task with a background command, follow-up, question, answer, cancel, continue, a declined command. Planner and reviewer could not edit. Folder prompt declined in a wide and in a narrow pane. Setup registers it in an empty config file, and agy keeps the entry. With it, `answer_prompt` again in Claude Code, whose hint line changes with the option, and in Codex: a command declined in each.
 - v0.7.4 (2026-12-20): token-efficient MCP schemas, briefs and caps, single-call `delegate(wait, auto_close, reuse)` and `wait(close)`, per-job/session token accounting, worker guardrails (Codex disables `orchmcp` MCP; agy runs `--no-server` with private 0600 settings; Claude disallows `Agent`), and full agy orchestration (`agy --server` per-conversation isolation + `herdr agent list` pane/workspace resolution, managed agy skill, safe permission setup).
-- 244 unit tests: `python3 -m unittest tests.test_jobs tests.test_workers tests.test_machines`.
+- v0.7.5 (2026-12-22): messages between agents are passed on whole: reports, `after` results, diffs, blocked and failure screens, digest messages. Caps apply only if the user sets them. A follow-up over 100 kB is handed over as a file. Unit tests only.
+- 245 unit tests: `python3 -m unittest tests.test_jobs tests.test_workers tests.test_machines`.

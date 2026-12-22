@@ -380,6 +380,11 @@ class Manager:
                 if not text.strip():
                     raise JobError("text is empty")
                 started = max(worker.turns(job) or [0])
+                if len(text.encode("utf-8", "replace")) > INLINE_BRIEF_MAX:  # too long to type: hand over a file, as _start does
+                    self.brief_dir.mkdir(parents=True, exist_ok=True)
+                    path = self.brief_dir / f"{jid}-{started + 1}.md"
+                    path.write_text(text + "\n")
+                    text = f"Read the whole file {path} first: it is the requester's next message to you. Then do what it says."
                 try:
                     worker.send(job, text)
                 except workers.NotReady:
@@ -557,8 +562,7 @@ class Manager:
             if part == "screen":
                 if not job["pane"]:
                     raise JobError(f"{jid} has no pane")
-                lines = [l for l in self.h.read(job["pane"], "visible").splitlines() if l.strip()]
-                return {"id": jid, "screen": "\n".join(lines[-60:])}
+                return {"id": jid, "screen": prompt.excerpt(self.h.read(job["pane"], "visible"))}
             if part != "turn":
                 raise JobError(f"unknown part {part!r}; it is final, turn or screen")
             ts = self._worker(job).turns(job) if job["session"] else {}
@@ -566,7 +570,7 @@ class Manager:
             t = ts.get(n) if n else None
             if not t:
                 raise JobError(f"{jid} has no turn yet")
-            return {"id": jid, "turn": n, "prompt": t.prompt[:2000], "steps": t.calls, "messages": t.texts}
+            return {"id": jid, "turn": n, "prompt": t.prompt, "steps": t.calls, "messages": t.texts}
 
     # -- monitor --------------------------------------------------------------------
 
@@ -958,7 +962,7 @@ class Manager:
             try:
                 rec = worker.find(job, state)
             except workers.StartFailed as e:
-                job.update(status="failed", finished=now, error=f"{e}; screen:\n" + self._screen_tail(job))
+                job.update(status="failed", finished=now, error=f"{e}; screen:\n" + self._excerpt(job))
                 return True
             if rec:
                 job.update(status="working", **rec)
@@ -971,7 +975,7 @@ class Manager:
                 return True
             if now - (job.get("start_from") or job["started"]) > float(self.cfg["worker"]["start_timeout_s"]):
                 job.update(status="failed", finished=now,
-                           error="worker session did not start; screen:\n" + self._screen_tail(job))
+                           error="worker session did not start; screen:\n" + self._excerpt(job))
                 return True
             return False
 
@@ -985,7 +989,7 @@ class Manager:
                            error=job["error"] if st == "done" else "worker pane was closed")
                 self._worker_closed(job)
             elif st != "done":
-                job.update(status="failed", finished=now, error="worker exited; screen:\n" + self._screen_tail(job))
+                job.update(status="failed", finished=now, error="worker exited; screen:\n" + self._excerpt(job))
                 self._worker_closed(job)
             else:
                 return False
@@ -1017,7 +1021,7 @@ class Manager:
                 if not fine and state == "working" and worker.watch_blocked:
                     return False  # e.g. retrying after an error
                 if t.reason == "no report":
-                    job.update(status="failed", finished=now, error="went idle without writing its report; screen:\n" + self._screen_tail(job))
+                    job.update(status="failed", finished=now, error="went idle without writing its report; screen:\n" + self._excerpt(job))
                     return True
                 question = None if worker.native_questions else workers.question_in(t.final)
                 gave_up = workers.gave_up(_clean_final(t.final))
@@ -1183,12 +1187,6 @@ class Manager:
         label = "orchmcp" + (f" {len(by_tab) + 1}" if by_tab else "")
         return self.h.tab_create(self.parent.workspace, cwd, label, env)
 
-    def _screen_tail(self, job: dict, n: int = 12) -> str:
-        try:
-            return self._tail(self.h.read(job["pane"], "visible"), n)
-        except (HerdrError, OSError):
-            return "(unreadable)"
-
     def _excerpt(self, job: dict) -> str:
         try:
             return prompt.excerpt(self.h.read(job["pane"], "visible"))
@@ -1203,9 +1201,6 @@ class Manager:
             return True
         except Exception:
             return False
-
-    def _tail(self, screen: str, n: int) -> str:
-        return "\n".join([l for l in screen.splitlines() if l.strip()][-n:])
 
     def _brief_diff(self, job: dict, ref: str) -> list[str]:
         where = job["machine"]
@@ -1222,7 +1217,7 @@ class Manager:
             out += ["", "## Files", *(f"- {f}" for f in files)]
         if diff:
             out += ["", *self._brief_diff(target, diff)]
-        out += ["", "Keep your final report concise. Include relevant files and checks."]
+        out += ["", "Your final message is passed back verbatim. Include relevant files and checks."]
         return "\n".join(out)
 
     def _given(self, job: dict) -> dict:
@@ -1234,8 +1229,8 @@ class Manager:
             res = dep["result"] or {}
             final = res.get("final") or "(no final message)"
             cap = int(c["dependency_chars"])
-            if len(final) > cap:
-                final = final[:cap] + " […]"
+            if 0 < cap < len(final):
+                final = final[:cap] + f"\n[… cut at {cap} chars]"
             after += [f"### {d}: {dep['task'].splitlines()[0][:120]}",
                       *([f"It ran on {dep['machine'] or hostname()}, another machine than yours, so its files may not be here."]
                         if dep["machine"] != where else []),
@@ -1270,7 +1265,7 @@ class Manager:
         if self.cfg["worker"].get("lean", True):
             out.append("- Read only listed/needed files (targeted ranges/grep). Run only targeted checks.")
             if not role:
-                out.append("- Your final message is passed back verbatim in <=5 lines (changes, files, check result)."
+                out.append("- Your final message is passed back verbatim (changes, files, check result, anything open)."
                            " Skip preambles and code dumps.")
         out += worker.report_note(job)
         if given["diff"]:
@@ -1310,11 +1305,11 @@ class Manager:
             if full:
                 cap = int(self.cfg["roles"].get(job.get("role"), {}).get("result_chars") or self.cfg["result"]["chars"])
                 final = res["final"] or "(the worker ended without a final message)"
-                v["final"] = final if len(final) <= cap else final[:cap] + f"\n[… cut at {cap} chars; result(handle) has the rest]"
+                v["final"] = final[:cap] + f"\n[… cut at {cap} chars; result(handle) has the rest]" if 0 < cap < len(final) else final
         if job["status"] == "question" and job["question"]:
             v["questions"] = job["question"]["questions"]
         if job["status"] == "blocked":
-            v["screen"] = prompt.focused_excerpt(job.get("screen") or "")
+            v["screen"] = job.get("screen") or ""
         return v
 
     def _save(self) -> None:

@@ -141,7 +141,7 @@ class Flow(Far):
         self.clock.t += 5
         self.step()
         text = mcp.fmt_job(self.collect(c)[0])
-        self.assertIn("in pane w1:p3 on box or through you (answer_prompt):", text)
+        self.assertIn("Pane w1:p3 on box is at a prompt only the user may answer.", text)
         self.assertIn("worker screen", text)
 
     def test_reports_cross_between_machines(self):
@@ -408,7 +408,9 @@ class Trouble(Far):
         jid = self.far()
         self.begin(jid).extend(turn(1, final="x" * 9000))
         self.step()
-        self.assertIn("result(handle) has the rest", self.collect()[0]["final"])
+        self.assertEqual(self.collect()[0]["final"], "x" * 9000)  # nothing is cut unless the user sets a cap
+        self.cfg["result"]["chars"] = 100
+        self.assertIn("result(handle) has the rest", self.m.view(self.m.jobs[jid], full=True)["final"])
         self.m.jobs[jid]["agent"] = "only-there"
         self.assertEqual(len(self.m.result(jid)["final"]), 9000)
 

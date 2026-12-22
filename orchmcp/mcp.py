@@ -93,7 +93,7 @@ TOOLS = [
     },
     {
         "name": "result",
-        "description": "Read full job output.",
+        "description": "final: whole last message. turn: steps and messages. screen: the pane as it is now.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -178,7 +178,8 @@ def fmt_job(v: dict) -> str:
         pane = v.get("pane")
         if v.get("machine"):
             pane = f"{pane} on {v['machine']}"
-        lines += [f"Ask the user to answer in pane {pane} or through you (answer_prompt):", v["screen"]]
+        lines += [f"Pane {pane} is at a prompt only the user may answer. Show them the prompt and its options from this screen, "
+                  "then pass on their choice with answer_prompt:", v["screen"]]
     if "final" in v:
         lines += ["--- final message ---", v["final"]]
     if "recorded_answer" in v:

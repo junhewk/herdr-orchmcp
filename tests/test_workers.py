@@ -1107,14 +1107,7 @@ class AgyAgent(Agents):
         self.assertTrue(prompt.same(screen, screen.replace("● Running… (12s)", "  Running… (13s)")))
         self.assertFalse(prompt.same(screen, screen.replace("sleep 10", "sleep 20")))  # digits count from the ─ line on
 
-    def test_focused_excerpt_bounds_an_unrecognized_screen(self):
-        shown = [f"line {i}" for i in range(40)]
-        screen = "\n\n".join(shown)
-        self.assertEqual(prompt.focused_excerpt(screen).splitlines(), shown[-24:])
-        self.assertEqual(prompt.focused_excerpt(screen, max_lines=3).splitlines(), shown[-3:])
-        self.assertEqual(prompt.focused_excerpt(screen, max_lines=0), "")
-
-    def test_blocked_report_is_compact_but_answer_checks_the_full_screen(self):
+    def test_blocked_report_and_answer_use_the_full_screen(self):
         job, _ = self.start("agy")
         pane = job["pane"]
         prefix = "Earlier output\n" + "\n".join(f"Log line {i}" for i in range(40))
@@ -1124,10 +1117,10 @@ class AgyAgent(Agents):
         self.clock.t += 4
         v = self.got(job)
         self.assertEqual(v["status"], "blocked")
-        self.assertLessEqual(len(v["screen"].splitlines()), 24)
+        self.assertEqual(v["screen"], prompt.excerpt(self.h.screen))
         self.assertIn("Run this command?", v["screen"])
         self.assertIn("4. No, cancel", v["screen"])
-        self.assertNotIn("Earlier output", mcp.fmt_job(v))
+        self.assertIn(job["screen"], mcp.fmt_job(v))
         self.assertEqual(job["screen"], prompt.excerpt(self.h.screen))
         self.assertTrue(job["screen"].startswith("Earlier output\n"))
 

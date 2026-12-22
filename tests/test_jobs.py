@@ -335,6 +335,34 @@ class JobFlow(Base):
         self.assertIn("Parser in parse.py; entry point parse(text).", brief)
         self.assertIn("Changed files: parse.py", brief)
 
+    def test_long_messages_between_agents_arrive_whole(self):
+        final = "\n".join(f"finding {i}: " + "detail " * 10 for i in range(200))
+        for role in ("worker", "planner", "reviewer"):
+            with self.subTest(role=role):
+                j1, p1 = self.run_job(role=role)
+                j2 = self.m.delegate("Use the report", after=[j1])["id"]
+                s1 = self.a.boot(p1)
+                self.m.tick()
+                self.a.log[s1] += turn(1, final=final)
+                self.m.tick()
+                self.assertIn(final.strip(), mcp.call_tool(self.m, "wait", {"handles": [j1]}))
+                self.assertIn(final.strip(), Path(self.m.jobs[j2]["brief"]).read_text())
+                self.m.close([j1, j2])
+
+    def test_a_follow_up_too_long_to_type_is_handed_over_as_a_file(self):
+        jid, pane = self.run_job()
+        sid = self.a.boot(pane)
+        self.m.tick()
+        self.a.log[sid] += turn(1, final="ok")
+        self.m.tick()
+        self.m.wait([jid], timeout_s=0)
+        text = "é" * 70_000  # 140 kB
+        self.m.reply(jid, text)
+        path = self.m.brief_dir / f"{jid}-2.md"
+        self.assertEqual(path.read_text(), text + "\n")
+        self.assertIn(str(path), self.a.injected[-1][1])
+        self.assertLess(len(self.a.injected[-1][1]), 1000)
+
     def test_failed_dependency_fails_dependent(self):
         j1, p1 = self.run_job()
         j2 = self.m.delegate("next", after=[j1])["id"]
@@ -1473,7 +1501,7 @@ class DshLog(unittest.TestCase):
 
 
 class Conversation(unittest.TestCase):
-    def test_digest_strips_code_fences_before_truncating_messages(self):
+    def test_digest_keeps_messages_whole(self):
         with tempfile.TemporaryDirectory() as d:
             projects = Path(d)
             log = projects / "repo" / "with-code.jsonl"
@@ -1487,8 +1515,7 @@ class Conversation(unittest.TestCase):
             log.write_text("\n".join(json.dumps(row) for row in rows))
             with mock.patch.object(context, "CLAUDE_PROJECTS", projects):
                 digest = context.conversation_digest("with-code", 4000)
-        self.assertEqual(digest, "User: Use `greet`.\n[code]\nKeep the function name.\n\n"
-                                 "Assistant: I drafted it.\n[code]\nThe names look good.")
+        self.assertEqual(digest, "\n\n".join(f"{who}: {row['message']['content']}" for who, row in zip(("User", "Assistant"), rows)))
 
     def test_agy_workspace_metadata_takes_precedence_over_tool_directory(self):
         with tempfile.TemporaryDirectory() as d:
@@ -1529,7 +1556,7 @@ class Conversation(unittest.TestCase):
             finally:
                 context.CLAUDE_PROJECTS = old
         self.assertEqual(out, "User: Let's refactor the parser.\n\nAssistant: Plan: split lexer.\n\nUser: Keep the public API.")
-        self.assertEqual(short, "User: Keep the public API.")
+        self.assertEqual(short, "[2 earlier messages left out]\n\nUser: Keep the public API.")
 
     def test_digest_reads_codex_rollout(self):
         sid = "01a28cd2-f051-7b32-8457-cd90c24da5ad"
@@ -1618,6 +1645,7 @@ class BriefContext(Base):
         self.assertTrue(short.startswith(f"{stat}\n\n{patch[:limit]}\n"))
         self.assertIn(f"diff cut at {limit} chars", short)
         self.assertTrue(short.endswith("Untracked files: extra.py"))
+        self.assertEqual(context.diff(cwd, ref), patch + "\nUntracked files: extra.py")  # no limit by default
         self.assertEqual(context.diff(cwd, ref, len(patch)), patch + "\nUntracked files: extra.py")
 
     def test_describe_files_resolves_range_and_single_line_references(self):

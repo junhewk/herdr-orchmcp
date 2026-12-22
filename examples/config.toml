@@ -2,7 +2,7 @@
 
 [worker]
 agent = ""                # who takes a job that names no agent, e.g. "codex"; empty: your main agent picks one each time
-lean = true               # ask for targeted reads and checks, and short reports
+lean = true               # ask for targeted reads and checks, and reports without preambles
 max_reuses = 3            # how many times a collected worker can take another job through `reuse`
 max_live = 4              # worker panes open at once; more delegates queue
 per_tab = 4               # panes per `orchmcp` tab (2x2), then another tab
@@ -30,12 +30,12 @@ start_timeout_s = 90      # fail a job whose session hasn't appeared by then
 
 [context]
 share_conversation = false # opt in to a digest of the requester's recent conversation
-conversation_chars = 1500
-diff_chars = 4000         # cap on the patch copied into a brief
-dependency_chars = 2000   # cap on each `after` job's report copied into a brief
+conversation_chars = 1500 # how far back the digest goes; messages in it are whole
+diff_chars = 0            # cap on the patch copied into a brief; 0: none, passed on whole
+dependency_chars = 0      # cap on each `after` job's report copied into a brief; 0: none
 
 [result]
-chars = 1200              # cap on the final message `wait` returns. `result` has the rest
+chars = 0                 # cap on the final message `wait` returns; 0: none. With one, `result` has the rest
 
 [wake]
 enabled = true            # prompt the requester's pane when results are ready and nobody is waiting
