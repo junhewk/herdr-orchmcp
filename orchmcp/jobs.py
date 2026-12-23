@@ -33,6 +33,9 @@ FOLLOWED = ("starting", "working", "blocked", "question", "done", *RESTING)
 # About a job on another machine: which one and how to reach it, whether it was offered to it and taken, why there is
 # no contact, that it must still be closed there. `news` counts reports, so that two alike aren't taken for one.
 FAR = {"machine": None, "via": None, "offered": False, "sent": False, "away": None, "tries": 0, "drop": False, "news": 0, "unseen": False}
+# A job may go through several short sessions: which one this is (`sid`: its id, if not the job's uid), how often it was
+# told to hand over, how many sessions this task has used, and what the earlier ones did.
+ONE_SESSION = {"sid": None, "part": 1, "nudged": 0, "parts": 1, "earlier": None, "steps": 0}
 BLOCKED_AFTER_S = 3  # a prompt that stays up this long is waiting for the user
 CANCEL_SETTLE_S = 8  # an interrupted agent that recorded no end of its turn, and sits idle this long, has stopped
 INLINE_BRIEF_MAX = 100_000  # bytes; one argv string may not exceed 128 KiB on Linux
@@ -207,7 +210,7 @@ class Manager:
                  diff: str | None = None, share_conversation: bool | None = None, name: str | None = None,
                  agent: str | None = None, role: str | None = None, model: str | None = None,
                  effort: str | None = None, machine: str | None = None, auto_close: bool = False,
-                 reuse: str | bool | None = None) -> dict:
+                 reuse: str | bool | None = None, full_tools: bool = False) -> dict:
         if not (task or "").strip():
             raise JobError("task is empty")
         r = self._role(role)
@@ -229,13 +232,13 @@ class Manager:
             cwd = there["cwd"] if where else os.path.abspath(os.path.expanduser(cwd or self.parent.cwd))
             if not where and not os.path.isdir(cwd):
                 raise JobError(f"cwd does not exist: {cwd}")
-            target = self._reuse_target(reuse, who, cwd, where, isolate, after) if reuse else None
+            target = self._reuse_target(reuse, who, cwd, where, isolate, after, bool(full_tools)) if reuse else None
             if target is None:
                 self.seq += 1
                 return self.view(self._new(
                     f"w{self.seq}", str(uuid.uuid4()), who, task, context_notes, files, cwd, isolate, name,
                     after=after, diff=diff or None, machine=where, via=self._link(where).spec if where else None,
-                    auto_close=bool(auto_close), share_conversation=r.get("share_conversation", self.cfg["context"]["share_conversation"])
+                    auto_close=bool(auto_close), full_tools=bool(full_tools), share_conversation=r.get("share_conversation", self.cfg["context"]["share_conversation"])
                     if share_conversation is None else bool(share_conversation)))
             delta = self._delta_brief(target, task, context_notes, files, diff)
             if not where:
@@ -250,7 +253,7 @@ class Manager:
                 self.changed.notify_all()
 
     def _reuse_target(self, reuse: str | bool, who: dict, cwd: str, where: str | None, isolate: bool,
-                      after: list[str]) -> dict | None:
+                      after: list[str], full_tools: bool = False) -> dict | None:
         if not isinstance(reuse, (str, bool)):
             raise JobError("reuse must be 'auto', a job handle, or a boolean")
         explicit = isinstance(reuse, str) and reuse != "auto"
@@ -271,7 +274,8 @@ class Manager:
             if (j["status"] == "done" and j["delivered"] and j["session"] and not j["isolate"]
                     and j.get("reuses", 0) < limit and j["id"] not in dependencies
                     and j["id"] not in self._reusing and j["id"] not in self._auto_closing
-                    and (j["cwd"], j["machine"]) == (cwd, where)
+                    and (j["cwd"], j["machine"], bool(j.get("full_tools"))) == (cwd, where, full_tools)
+                    and not self._is_long(j)
                     and all(j[k] == who[k] for k in ("agent", "role", "model", "effort"))
                     and (where or (j["pane"] and self.h.pane(j["pane"]) is not None
                                    and ((agents or {}).get(j["pane"]) or {}).get("agent_status") not in ("working", "blocked")))):
@@ -296,7 +300,7 @@ class Manager:
                 "diff": None, "share_conversation": False, **FAR,
                 "status": "queued", "pane": None, "tab": None, "session": None, "record": None, "socket": None,
                 "target": 1, "result": None, "question": None, "delivered": False, "error": None,
-                "auto_close": False, "reuses": 0,
+                "auto_close": False, "reuses": 0, **ONE_SESSION, "full_tools": False,
                 "cancel_requested": False, "created": self.clock(), "started": None, "finished": None,
                 "brief": None, "missing_since": None, "asker": getattr(self.caller, "session", None) or self.parent.session_id, **more,
             }
@@ -390,6 +394,13 @@ class Manager:
                 text = text or "\n".join(answers or [])
                 if not text.strip():
                     raise JobError("text is empty")
+                if st == "done" and self._is_long(job):
+                    # Its session is long already, and each step would send all of it again.
+                    job.update(parts=1, earlier=None)
+                    self._fresh(job, "## Report so far", (job["result"] or {}).get("final") or "(none)",
+                                "", "## Next message from the requester: do this now", text)
+                    self._save()
+                    return self.view(job)
                 started = max(worker.turns(job) or [0])
                 if len(text.encode("utf-8", "replace")) > INLINE_BRIEF_MAX:  # too long to type: hand over a file, as _start does
                     self.brief_dir.mkdir(parents=True, exist_ok=True)
@@ -402,8 +413,8 @@ class Manager:
                     raise JobError(f"nothing was sent: the pane of {jid} ({job['pane']}) does not show "
                                    f"{job.get('agent') or 'dsh'}'s input line. It may be at a prompt that is the user's to answer; "
                                    "the user should look there") from None
-                job.update(status="working", target=started + 1, delivered=False, cancel_requested=False,
-                           question=None, finished=None, started=self.clock())
+                job.update(status="working", target=started + 1, delivered=False, cancel_requested=False, parts=1, earlier=None,
+                           nudged=job.get("steps", 0) // (worker.max_steps() or 1), question=None, finished=None, started=self.clock())
                 self._save()
                 return self.view(job)
             if st == "blocked":
@@ -753,6 +764,7 @@ class Manager:
             job["offered"] = True
             self._save()
             return {**{k: job[k] for k in ("id", "uid", "task", "files", "cwd", "isolate", "name")}, "notes": job["context"],
+                    "full_tools": bool(job.get("full_tools")),
                     "who": {k: job[k] for k in ("agent", "role", "read_only", "model", "effort")}, "given": self._given(job)}
 
     def accepted(self, job: dict, there: dict) -> None:
@@ -836,7 +848,8 @@ class Manager:
                 raise JobError(f"an earlier {id} of this session is still running there")
             if old:
                 self._close_pane(old)
-            return self._new(id, uid, who, rest["task"], rest["notes"], rest["files"], rest["cwd"], rest["isolate"], rest["name"], given=given)
+            return self._new(id, uid, who, rest["task"], rest["notes"], rest["files"], rest["cwd"], rest["isolate"], rest["name"], given=given,
+                             full_tools=bool(rest.get("full_tools")))
 
     def collected(self, acks: list) -> None:
         with self.lock:
@@ -877,8 +890,8 @@ class Manager:
             job.update(status="failed", error=f"start: {e if str(e) else type(e).__name__}", finished=self.clock())
         return True
 
-    def _start(self, job: dict) -> None:
-        brief = self._write_brief(job)
+    def _start(self, job: dict, brief: Path | None = None) -> None:
+        brief = brief or self._write_brief(job)
         inline = brief.stat().st_size <= INLINE_BRIEF_MAX
         worker = self._worker(job)
         job.pop("given", None)
@@ -888,6 +901,37 @@ class Manager:
         job.update(tab=tab, pane=pane, status="starting", started=self.clock(), brief=str(brief))
         self._save()  # first: if we are stopped here, it must not be started again
         worker.start(job, command, brief, inline)
+
+    def _is_long(self, job: dict) -> bool:
+        """Whether its session has used up its steps, so that more work should go to a fresh one."""
+        if job["machine"]:
+            return False  # the other machine sees to it
+        limit = self._worker(job).max_steps()
+        return bool(limit) and job.get("steps", 0) >= limit
+
+    def _fresh(self, job: dict, *more: str) -> None:
+        """Go on with a job in a new session, in the same folder: it gets the job's brief and `more`, not the old session."""
+        part = job.get("part", 1) + 1
+        first = Path(job["brief"]).with_name(f"{job['id']}.md")
+        where = f"on branch {job['branch']} and in its working tree" if job["branch"] else "in the working tree"
+        try:
+            start = first.read_text().rstrip()
+        except OSError:  # cleaned up by hand
+            start = f"[{workers.marker(job)}]\n\n## Task\n{job['task']}\n\n{job['context']}".rstrip()
+        first.parent.mkdir(parents=True, exist_ok=True)
+        text = [start, "", f"## Session {part}",
+                f"Earlier sessions worked on this. What they changed is {where}; look at it with git where you need to. "
+                "Don't redo or recheck what is reported as done. Your final report covers the whole job.", "", *more]
+        brief = first.with_name(f"{job['id']}-s{part}.md")
+        brief.write_text("\n".join(text) + "\n")
+        self._close_pane(job)
+        job.update(part=part, sid=str(uuid.uuid4()), session=None, record=None, socket=None, pane=None, tab=None, target=1, steps=0,
+                   nudged=0, delivered=False, cancel_requested=False, question=None, finished=None, missing_since=None,
+                   blocked_since=None, start_from=None, error=None)
+        try:
+            self._start(job, brief)
+        except Exception as e:
+            job.update(status="failed", error=f"start of session {part}: {e if str(e) else type(e).__name__}", finished=self.clock())
 
     def _default(self, where: str) -> str:
         """Who takes a job that names no agent: the user's choice, or the only one there is."""
@@ -1024,6 +1068,7 @@ class Manager:
         if st == "question" and not asked:
             job.update(status="working", question=None)
             st = "working"
+        job["steps"] = sum(t.steps for t in ts.values())
         if st == "working":
             ended = [t for n, t in ts.items() if n >= job["target"] and t.ended]
             if ended:
@@ -1046,6 +1091,14 @@ class Manager:
                 out_tok = sum(turn.output_tokens for turn in turns)
                 if in_tok + out_tok > 0:
                     result["tokens"] = {"input": in_tok, "cached": cached_tok, "output": out_tok, "total": in_tok + out_tok}
+                result = _add_up(job.get("earlier"), result)
+                if fine and workers.hands_over(result["final"]) and worker.max_steps() and not job["cancel_requested"]:
+                    if job.get("parts", 1) < int(self.cfg["worker"]["max_sessions"]):
+                        job.update(earlier=result, parts=job.get("parts", 1) + 1)
+                        self._fresh(job, "## Handover from the session before", result["final"])
+                        return True
+                    gave_up = True  # it goes round in circles, or is far too big for one job
+                    result["reason"] = f"unfinished after {job['parts']} sessions"
                 cancelled = job["cancel_requested"] and not fine
                 job.update(
                     status="cancelled" if cancelled else "question" if question else "done" if fine and not gave_up else "failed",
@@ -1053,6 +1106,11 @@ class Manager:
                     finished=now, delivered=False, cancel_requested=False, result=result,
                 )
                 return True
+            limit = worker.max_steps()
+            if limit and state == "working" and not job["cancel_requested"] and job["steps"] >= limit * (job.get("nudged", 0) + 1):
+                job["nudged"] = job["steps"] // limit  # first: if typing fails, it is told at the next limit, not every second
+                worker.type(job, workers.HAND_OVER)
+                self._save()
             return False
         return self._resumed(job, ts)
 
@@ -1314,6 +1372,8 @@ class Manager:
             v["pane"] = job["pane"]
         if job["branch"]:
             v["branch"] = job["branch"]
+        if job.get("part", 1) > 1:
+            v["session"] = job["part"]
         if job["after"] and job["status"] == "queued":
             v["after"] = job["after"]
         if job["error"] or job.get("trouble") or job["away"]:
@@ -1352,9 +1412,21 @@ class Manager:
         self.jobs = data.get("jobs") or {}
         for job in self.jobs.values():  # saved by a version that only knew dsh
             for k, v in {"uid": str(uuid.uuid4()), "agent": "dsh", "role": "worker", "read_only": False,
-                         "model": "", "effort": "", "record": None, "auto_close": False, "reuses": 0, **FAR}.items():
+                         "model": "", "effort": "", "record": None, "auto_close": False, "reuses": 0, **ONE_SESSION, "full_tools": False, **FAR}.items():
                 job.setdefault(k, v)
         self.woken = data.get("woken", "")
+
+
+def _add_up(earlier: dict | None, result: dict) -> dict:
+    """The result of a task that took several sessions: the last one's report, and what all of them did."""
+    if not earlier:
+        return result
+    out = {**result, "files": list(dict.fromkeys([*earlier["files"], *result["files"]])),
+           **{k: earlier[k] + result[k] for k in ("tool_calls", "seconds")}}
+    a, b = earlier.get("tokens"), result.get("tokens")
+    if a or b:
+        out["tokens"] = {k: (a or {}).get(k, 0) + (b or {}).get(k, 0) for k in ("input", "cached", "output", "total")}
+    return out
 
 
 def _agent(name: str | None) -> str:

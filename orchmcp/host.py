@@ -23,7 +23,7 @@ from .jobs import Manager, Parent, _log
 from .machines import PROTOCOL, UPDATE, JobError
 
 IDLE_EXIT_S = 120  # the other side asks at least every 10 s while it has jobs here
-SENT = ("status", "delivered", "news", "unseen", "pane", "session", "result", "question", "error", "trouble", "screen", "branch", "cwd", "ended_as", "agent", "model")
+SENT = ("status", "delivered", "news", "unseen", "pane", "session", "result", "question", "error", "trouble", "screen", "branch", "cwd", "ended_as", "agent", "model", "part")
 
 
 class Host:

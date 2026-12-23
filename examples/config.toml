@@ -5,12 +5,17 @@ agent = ""                # who takes a job that names no agent, e.g. "codex"; e
 lean = true               # ask for targeted reads and checks, and reports without preambles
 max_reuses = 3            # how many times a collected worker can take another job through `reuse`
 max_live = 4              # worker panes open at once; more delegates queue
+max_sessions = 8          # fresh sessions a task may go through (see max_steps) before it comes back unfinished
 per_tab = 4               # panes per `orchmcp` tab (2x2), then another tab
 start_timeout_s = 90      # fail a job whose session hasn't appeared by then
 
 # [agents.codex]          # any of: command, args, read_only_args, model, effort, data_dir, record = false (report by file)
 # model = "gpt-6.2-sol"
 # effort = "max"
+
+# [agents.claude]
+# max_steps = 15          # after about this many steps, a worker hands over to a fresh session; 0: never
+# lean_args = ["--strict-mcp-config", "--disable-slash-commands", "--tools", "Bash,Read,Edit,Write"]  # unless full_tools; []: none
 
 # [agents.fast]           # an agent of your own; `kind` says which agent it really is
 # kind = "opencode"

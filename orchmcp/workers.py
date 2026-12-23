@@ -41,10 +41,19 @@ ASK = "If blocked on a choice, ask with options. Your final starts with `QUESTIO
 GIVE_UP = "If unable to do the task, start your final with `FAILED:` and say why."
 _QUESTION = re.compile(r"^\W*QUESTION\W{0,3}:[\s*_]*", re.I)
 _FAILED = re.compile(r"^\W*FAILED\W{0,3}:")
+_HANDOVER = re.compile(r"^\W*HANDOVER\W{0,3}:")
+HAND_OVER = ("[orchmcp] This session has reached its step limit. Finish the edit you are in, start nothing new. If the task is done, give "
+             "your whole final report as the brief asks. Otherwise end now with a message that starts with `HANDOVER:`. A fresh "
+             "session goes on in the same folder and sees only the brief and that message, so say: what is done, what remains, "
+             "where (`file:line`), what you decided or ruled out and why, and which checks passed or failed. Anything you left running is stopped.")
 
 
 def gave_up(final: str) -> bool:
     return bool(_FAILED.match(final or ""))
+
+
+def hands_over(final: str) -> bool:
+    return bool(_HANDOVER.match(final or ""))
 
 
 def question_in(final: str) -> str | None:
@@ -71,6 +80,7 @@ class Worker:
     model_flags: tuple[str, ...] | None = None   # "{}" is replaced by the value
     effort_flags: tuple[str, ...] | None = None
     interrupt_keys: tuple[str, ...] = ("esc",)
+    counts_steps = False   # its record tells steps apart, and it takes a message between two of them
 
     def __init__(self, h: Herdr, name: str, spec: dict, clock=time.time):
         self.h, self.name, self.spec, self.clock = h, name, spec, clock
@@ -85,9 +95,15 @@ class Worker:
         for what, flags in (("model", self.model_flags), ("effort", self.effort_flags)):
             if job.get(what):
                 out += [f.replace("{}", job[what]) for f in flags or ()]
+        if not job.get("full_tools"):
+            out += spec.get("lean_args") or []
         if job.get("read_only"):
             out += spec.get("read_only_args") or []
         return out
+
+    def max_steps(self) -> int:
+        """Steps after which a session should hand over to a fresh one; 0: no limit."""
+        return max(0, int(self.spec.get("max_steps") or 0)) if self.counts_steps else 0
 
     def supports(self, what: str) -> bool:
         return bool({"model": self.model_flags, "effort": self.effort_flags}[what])
@@ -171,14 +187,21 @@ class Worker:
 class Claude(Worker):
     model_flags = ("--model", "{}")
     effort_flags = ("--effort", "{}")
+    counts_steps = True
     writes = {"Edit": "file_path", "Write": "file_path", "MultiEdit": "file_path", "NotebookEdit": "notebook_path"}
 
     def command(self, job):
-        return [*super().command(job), "--session-id", job["uid"]]
+        return [*super().command(job), "--session-id", job.get("sid") or job["uid"]]
 
     def find(self, job, state):
-        p = next(self.home("CLAUDE_CONFIG_DIR", ".claude").glob(f"projects/*/{job['uid']}.jsonl"), None)
-        return {"session": job["uid"], "record": str(p)} if p else None
+        sid = job.get("sid") or job["uid"]  # a job that went on in a fresh session has another than its first
+        p = next(self.home("CLAUDE_CONFIG_DIR", ".claude").glob(f"projects/*/{sid}.jsonl"), None)
+        return {"session": sid, "record": str(p)} if p else None
+
+    def report_note(self, job):
+        n = self.max_steps()
+        return [f"- Sessions are kept to about {n} steps: make independent tool calls together in one step. "
+                "Told to hand over, do so at once."] if n else []
 
     def turns(self, job, state=None):
         # A stop hook can send a finished worker back to work, so while it is busy only Claude's own end mark counts.
@@ -189,7 +212,7 @@ class Claude(Worker):
         return ts
 
     def read(self, job, record):
-        f = Fold()
+        f, counted = Fold(), {}
         for e in _rows(record):
             if e.get("isSidechain") or e.get("isMeta") or e.get("isCompactSummary"):
                 continue
@@ -212,8 +235,17 @@ class Claude(Worker):
                 f.say(text, message.get("model"))
                 usage = message.get("usage")
                 if isinstance(usage, dict):
-                    f.usage(_token_count(usage, "input_tokens"), _token_count(usage, "cache_read_input_tokens"),
-                            _token_count(usage, "output_tokens"))
+                    # A message is written as one row per block, each with the usage so far: count it once, as it ends up.
+                    # Claude's input_tokens leaves out what the cache read or wrote; orchmcp's input is all of it.
+                    read = _token_count(usage, "cache_read_input_tokens")
+                    now = (_token_count(usage, "input_tokens") + read + _token_count(usage, "cache_creation_input_tokens"),
+                           read, _token_count(usage, "output_tokens"))
+                    before = counted.get(message.get("id"))
+                    if message.get("id"):
+                        counted[message["id"]] = now
+                    f.usage(*(a - b for a, b in zip(now, before or (0, 0, 0))))
+                    if before is None:
+                        f.step()
                 for b in blocks:
                     if b.get("type") == "tool_use":
                         f.call(b.get("name", ""), b.get("input") or {}, (b.get("input") or {}).get(self.writes.get(b.get("name"), "")), b.get("id"))
@@ -841,6 +873,10 @@ class Fold:
             self.cur.input_tokens += input_tokens
             self.cur.cached_tokens += cached_tokens
             self.cur.output_tokens += output_tokens
+
+    def step(self) -> None:
+        if self.cur:
+            self.cur.steps += 1
 
     def say(self, text: str, model: str | None = None, again: bool = True) -> None:
         if not self.cur:

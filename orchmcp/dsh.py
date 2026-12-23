@@ -169,6 +169,7 @@ class Turn:
     input_tokens: int = 0
     cached_tokens: int = 0
     output_tokens: int = 0
+    steps: int = 0  # requests to the model, if the record tells them apart
 
     @property
     def total_tokens(self) -> int:

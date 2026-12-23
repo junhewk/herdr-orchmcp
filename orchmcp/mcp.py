@@ -21,7 +21,8 @@ PROGRESS_S = 30  # how often a waiting call says it is alive, if the client aske
 
 PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 
-INSTRUCTIONS = ("Delegate self-contained tasks to herdr workers. Split work into small independent tasks and start them "
+INSTRUCTIONS = ("Delegate self-contained tasks to herdr workers. One result per task: name the files, what may change and the check "
+                "that proves it. Split work into small independent tasks and start them "
                 "all in one message (isolate if they edit the same repo); after is only for real dependencies. "
                 "Follow each receipt's next line. While a worker or reviewer runs, start other work or check finished work. "
                 "Rerun a worker's checks only for a gap or contradiction. reply for follow-ups, close when done.")
@@ -49,6 +50,7 @@ TOOLS = [
                 "machine": {"type": "string"},
                 "wait": {"type": "boolean"},
                 "auto_close": {"type": "boolean"},
+                "full_tools": {"type": "boolean", "description": "Claude: with MCP servers, plugins, skills and web. Only if the task needs them."},
                 "reuse": {"type": "string", "description": "'auto' or handle to reuse idle pane"},
             },
             "required": ["task"],
@@ -165,6 +167,8 @@ def fmt_job(v: dict) -> str:
     if tokens := v.get("tokens"):
         n = tokens["total"]
         meta.append(f"{n / 1000:.1f}k tok" if n >= 1000 else f"{n} tok")
+    if v.get("session"):
+        meta.append(f"session {v['session']}")
     if v.get("after"):
         meta.append("after " + ",".join(v["after"]))
     if v.get("branch"):
@@ -223,7 +227,7 @@ def call_tool(m: Manager, name: str, a: dict, cancelled: threading.Event | None 
         v = m.delegate(a.get("task", ""), a.get("context", ""), a.get("files"), a.get("after"), a.get("cwd"),
                        bool(a.get("isolate")), a.get("diff"), a.get("share_conversation"), a.get("name"),
                        a.get("agent"), a.get("role"), a.get("model"), a.get("effort"), a.get("machine"),
-                       auto_close=auto_close, reuse=a.get("reuse"))
+                       auto_close=auto_close, reuse=a.get("reuse"), full_tools=bool(a.get("full_tools")))
         if t is not None:
             return _fmt_wait(m.wait([v["id"]], all_=True, timeout_s=t, close=auto_close, cancelled=cancelled))
         return f"{fmt_job(v)}\n{_next(m)}"

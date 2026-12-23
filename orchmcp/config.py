@@ -15,6 +15,8 @@ DEFAULTS: dict = {
         "agent": "",
         "lean": True,
         "max_reuses": 3,
+        # Fresh sessions one task may go through at `max_steps` before it comes back unfinished.
+        "max_sessions": 8,
         # Worker panes open at once. More delegates queue; finished, collected workers are closed to make room.
         "max_live": 4,
         # Panes per herdr tab before a new `orchmcp` tab is opened.
@@ -24,12 +26,16 @@ DEFAULTS: dict = {
     },
     # Per agent: command, args (always added), read_only_args (added for planner and reviewer), model, effort,
     # data_dir (where it keeps its sessions, if moved). A new name needs `kind`: one of these, or any agent herdr knows.
+    # lean_args (added unless the job asks for `full_tools`) and max_steps (then the job goes on in a fresh session)
+    # keep sessions small, as every step sends the whole session again. So far only claude's steps are counted.
     "agents": {
         # accept-edits asks before every command; auto runs them in agy's sandbox and only asks about risky ones.
         "agy": {"args": ["--mode", "auto", "--no-server"]},
         # "auto": Claude Code judges each action itself; only risky ones stop for the user.
         "claude": {"args": ["--permission-mode", "auto", "--disallowedTools", "AskUserQuestion,EnterPlanMode,Agent"],
-                   "read_only_args": ["--disallowedTools", "Edit,Write,NotebookEdit"]},
+                   "read_only_args": ["--disallowedTools", "Edit,Write,NotebookEdit"],
+                   "lean_args": ["--strict-mcp-config", "--disable-slash-commands", "--tools", "Bash,Read,Edit,Write"],
+                   "max_steps": 15},
         "codex": {"read_only_args": ["--sandbox", "read-only", "--ask-for-approval", "never"]},
         "dsh": {"command": ["dsh-tui"]},
         "hermes": {"command": ["hermes", "chat"], "args": ["--source", "tool"]},

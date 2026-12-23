@@ -394,8 +394,135 @@ class Claude(Agents):
                              usage={"input_tokens": 12, "output_tokens": 4})])
         parsed = self.m._worker({"agent": "claude"}).read({}, log)
         self.assertEqual([t.final for t in parsed.values()], ["First result", "Second result"])
-        self.assert_tokens(parsed[1], 260, 95, 25)
+        self.assert_tokens(parsed[1], 355, 95, 25)  # what came from the cache is part of the input
         self.assert_tokens(parsed[2], 12, 0, 4)
+        self.assertEqual([t.steps for t in parsed.values()], [2, 1])
+
+    def test_a_message_in_several_rows_is_one_step_and_counted_once(self):
+        log = self.dir / "claude.jsonl"
+        part = lambda out, block: self.say("tool_use", block, id="msg_1", usage={
+            "input_tokens": 2, "cache_read_input_tokens": 50, "cache_creation_input_tokens": 8, "output_tokens": out})
+        lines(log, [self.user("Task"), part(1, {"type": "text", "text": "I will"}),
+                    part(30, {"type": "tool_use", "name": "Bash", "input": {"command": "ls"}})])
+        parsed = self.m._worker({"agent": "claude"}).read({}, log)
+        self.assert_tokens(parsed[1], 60, 50, 30)
+        self.assertEqual(parsed[1].steps, 1)
+
+    # -- short sessions
+
+    def log(self, job):
+        return self.data / "claude/projects/-repo" / f"{job['sid'] or job['uid']}.jsonl"
+
+    def work(self, job, n, prompt="task", **use):
+        """The session does n steps of its turn."""
+        use = {"name": "Bash", "input": {"command": "ls"}, **use}
+        lines(self.log(job), [*([self.user(prompt)] if prompt else []),
+                              *(self.say("tool_use", {"type": "tool_use", **use}, id=f"m{os.urandom(4).hex()}",
+                                         usage={"input_tokens": 10, "output_tokens": 1}) for _ in range(n))])
+        self.state(job["pane"], "working")
+        self.m.tick()
+        self.m.tick()
+
+    def finish(self, job, text):
+        lines(self.log(job), [self.say("end_turn", {"type": "text", "text": text}), {"type": "system", "subtype": "turn_duration"}])
+        self.state(job["pane"], "idle")
+        self.m.tick()
+
+    def told(self, job):
+        return [c for c in self.h.calls if c[0] == "prompt" and c[2] == workers.HAND_OVER]
+
+    def test_a_long_session_hands_over_to_a_fresh_one(self):
+        self.cfg["agents"]["claude"]["max_steps"] = 3
+        job, _ = self.start("claude")
+        old, uid = job["pane"], job["uid"]
+        self.work(job, 2, name="Write", input={"file_path": f"{self.cwd}/a.py"})
+        self.assertEqual(self.told(job), [])
+        self.work(job, 1, prompt=None)
+        self.m.tick()
+        self.assertEqual(self.told(job), [("prompt", old, workers.HAND_OVER)])  # once, not every tick
+        self.finish(job, "HANDOVER: a.py is done, b.py:12 remains")
+        self.assertEqual((job["status"], job["part"], job["uid"]), ("starting", 2, uid))
+        self.assertNotIn(job["sid"], (None, uid))
+        self.assertIsNone(self.h.pane(old))
+        self.assertIn(f"--session-id {job['sid']}", [c for c in self.h.calls if c[0] == "run"][-1][2])
+        brief = (self.m.brief_dir / f"{job['id']}-s2.md").read_text()
+        self.assertTrue(brief.startswith((self.m.brief_dir / f"{job['id']}.md").read_text().rstrip()))
+        self.assertTrue(brief.endswith("HANDOVER: a.py is done, b.py:12 remains\n"))
+        self.assertEqual(self.m.wait([job["id"]], timeout_s=0)["ready"], [])  # the requester isn't bothered with it
+        self.work(job, 1, name="Write", input={"file_path": f"{self.cwd}/b.py"})
+        self.finish(job, "RESULT")
+        v = self.m.wait([job["id"]], timeout_s=0)["ready"][0]
+        self.assertEqual((v["status"], v["final"], v["files"], v["tool_calls"], v["session"]), ("done", "RESULT", ["a.py", "b.py"], 4, 2))
+        self.assertEqual(v["tokens"], {"input": 40, "cached": 0, "output": 4, "total": 44})
+
+    def test_no_limit_no_handover(self):
+        self.cfg["agents"]["claude"]["max_steps"] = 0
+        job, _ = self.start("claude")
+        self.work(job, 40)
+        self.assertEqual(self.told(job), [])
+        self.finish(job, "HANDOVER: is just a word here")
+        self.assertEqual(job["status"], "done")
+
+    def test_a_worker_that_is_done_when_told_is_done(self):
+        self.cfg["agents"]["claude"]["max_steps"] = 2
+        job, _ = self.start("claude")
+        self.work(job, 2)
+        self.finish(job, "RESULT")
+        self.assertEqual((job["status"], job["part"]), ("done", 1))
+
+    def test_a_task_that_never_ends_comes_back(self):
+        self.cfg["agents"]["claude"]["max_steps"] = 1
+        self.cfg["worker"]["max_sessions"] = 2
+        job, _ = self.start("claude")
+        self.work(job, 1)
+        self.finish(job, "HANDOVER: one")
+        self.work(job, 1)
+        self.finish(job, "HANDOVER: two")
+        v = self.m.wait([job["id"]], timeout_s=0)["ready"][0]
+        self.assertEqual((v["status"], v["final"], v["reason"]), ("failed", "HANDOVER: two", "unfinished after 2 sessions"))
+
+    def test_a_cancelled_worker_does_not_hand_over(self):
+        self.cfg["agents"]["claude"]["max_steps"] = 1
+        job, _ = self.start("claude")
+        self.work(job, 1)
+        self.m.cancel(job["id"])
+        self.finish(job, "HANDOVER: one")
+        self.assertEqual(job["part"], 1)
+        self.assertNotEqual(job["status"], "starting")
+
+    def test_a_follow_up_to_a_long_session_starts_a_fresh_one(self):
+        self.cfg["agents"]["claude"]["max_steps"] = 2
+        job, _ = self.start("claude")
+        self.work(job, 2)
+        self.finish(job, "RESULT 1")
+        self.m.wait([job["id"]], timeout_s=0)
+        self.assertEqual(self.m.delegate("another", agent="claude", reuse="auto")["id"], "w2")  # too long to be reused
+        v = self.m.reply(job["id"], "a.py:3 is wrong")
+        self.assertEqual((v["status"], v["session"]), ("starting", 2))
+        brief = (self.m.brief_dir / f"{job['id']}-s2.md").read_text()
+        self.assertIn("## Report so far\nRESULT 1\n", brief)
+        self.assertTrue(brief.endswith("do this now\na.py:3 is wrong\n"))
+        self.work(job, 1)
+        self.finish(job, "RESULT 2")
+        self.assertEqual(self.m.wait([job["id"]], timeout_s=0)["ready"][0]["final"], "RESULT 2")
+        self.m.reply(job["id"], "thanks, and b.py?")  # short: it goes on, and knows what it knew
+        self.assertEqual(self.h.calls[-1], ("prompt", job["pane"], "thanks, and b.py?"))
+
+    def test_a_fresh_session_without_the_old_brief_gets_the_task(self):
+        self.cfg["agents"]["claude"]["max_steps"] = 1
+        job, _ = self.start("claude")
+        self.work(job, 1)
+        (self.m.brief_dir / f"{job['id']}.md").unlink()
+        self.finish(job, "HANDOVER: one")
+        self.assertEqual(job["status"], "starting")
+        self.assertIn(f"## Task\n{job['task']}", (self.m.brief_dir / f"{job['id']}-s2.md").read_text())
+
+    def test_lean_unless_the_job_needs_all_tools(self):
+        _, cmd = self.start("claude")
+        self.assertIn("--strict-mcp-config --disable-slash-commands --tools Bash,Read,Edit,Write ", cmd)
+        _, cmd = self.start("claude", full_tools=True)
+        self.assertNotIn("--strict-mcp-config", cmd)
+        self.assertNotIn("--tools", cmd)
 
     def test_turns(self):
         job, cmd = self.start("claude", model="haiku", effort="low")

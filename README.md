@@ -232,6 +232,14 @@ either. Messages are passed on whole, unless you set a cap (`[result]` `chars`, 
 that, not the screen, to know when a turn ends, what the final message is and which files changed. Follow-ups are typed
 into the same session, so a worker keeps what it knows.
 
+**Short sessions.** An agent sends its whole session again with every step, so long sessions cost the most. Claude Code
+workers therefore start with only Bash, Read, Edit and Write: no MCP servers, plugins, skills or web, unless `delegate`
+gets `full_tools = true`. After about 15 steps (`max_steps` under `[agents.claude]`; 0 turns it off) orchmcp tells the
+worker to hand over. It writes what is done and what remains, and a fresh session goes on in the same folder with the
+brief and that message. The job keeps its handle, and only its final report comes back. A `reply` to a finished job with a long
+session starts a fresh one too. After `max_sessions` the job comes back unfinished: it was too big. Other agents
+keep one session per job for now.
+
 The design, and the facts about each agent it rests on, are in [docs/SPEC.md](docs/SPEC.md).
 
 ## Troubleshooting

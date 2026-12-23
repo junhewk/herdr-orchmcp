@@ -96,6 +96,17 @@ header. Conversation digests are opt-in (`share_conversation = false`).
   `[worker]` `max_reuses` defaults to 3.
 - `wait(close=true)` closes finished panes as it collects them. The default timeout is 600 s, capped at 1500 s: Claude Code aborts a call after 1800 s without an answer or progress. If the client sends a `progressToken`, a waiting call reports progress every 30 s. A cancelled wait ends without marking reports as delivered. Reports, `after` results, diffs and blocked screens are passed on whole. `chars`, `result_chars`, `dependency_chars` and `diff_chars` are caps only if the user sets them.
 
+## Short sessions
+
+Every model request carries the whole session, so its cost grows with the steps before it. A job is therefore not one session.
+
+- **Lean start:** `lean_args` are added unless the job has `full_tools`. In an empty folder, Claude Code 2.1.357 starts with 7.0k tokens instead of 27.8k.
+- **Steps:** requests to the model, counted by message id in Claude's transcript (a message is one row per block). At every multiple of `max_steps`, `HAND_OVER` is typed into the working pane. Claude Code takes it between two tool calls, in the same turn (verified).
+- **Handover:** a turn that ends with `HANDOVER:` closes the pane. A new session (`sid`) starts in the same `cwd`, with the first brief plus only the latest handover (`<job>-s<n>.md`). Handle, `uid`, branch and `after` stay; files, calls, seconds and tokens add up. Earlier handovers aren't passed on: each has to be complete.
+- **Brake:** after `[worker]` `max_sessions` the job ends `failed` with the last handover as its message.
+- **Follow-ups:** `reply` to a `done` job whose session has reached `max_steps` starts a fresh session with the brief, the last report and the message. Such a worker isn't eligible for `reuse`. Questions are always answered in the session that asked.
+- Only agents with `counts_steps` (Claude) do this. Another needs a record that tells steps apart, and has to take a message mid-turn.
+
 ## Data model
 
 An MCP server normally has one Manager. An agy MCP process without a pane ID has one Manager per
