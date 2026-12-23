@@ -74,6 +74,7 @@ DEFAULTS: dict = {
 
 CONFIG_PATH = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "orchmcp" / "config.toml"
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "orchmcp"
+MAX_WAIT_S = 1500  # Claude Code gives up on a call after 1800 s without an answer or progress; answer well before that
 
 
 def load_config(path: str | Path | None = None) -> dict:

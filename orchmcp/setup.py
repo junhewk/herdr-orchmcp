@@ -16,7 +16,7 @@ from pathlib import Path
 
 from . import workers
 from .compat import tomllib
-from .config import CONFIG_PATH, load_config
+from .config import CONFIG_PATH, MAX_WAIT_S, load_config
 from .herdr import Herdr
 from .machines import known
 
@@ -24,10 +24,10 @@ LAUNCHER = Path(__file__).resolve().parents[1] / "bin" / "orchmcp"
 
 # Codex hides the environment from MCP servers and limits each call, so both are spelled out:
 # how to reach herdr, where to open panes, which pane to wake, SSH keys for other
-# machines, and that `wait` may take 30 minutes.
+# machines, and that `wait` may take 25 minutes.
 CODEX_VARS = ["HERDR_PANE_ID", "HERDR_WORKSPACE_ID", "HERDR_SOCKET_PATH", "SSH_AUTH_SOCK"]
 OLD_CODEX_VARS = CODEX_VARS[:3]  # what we wrote before other machines came in
-CALL_TIMEOUT_S = 1860  # `wait` may take 30 minutes; agy and Codex both stop calls at their own limit
+CALL_TIMEOUT_S = 1860  # more than MAX_WAIT_S; agy and Codex both stop calls at their own limit
 AGY_SKILL_MARKER = "<!-- orchmcp-managed -->"
 AGY_SKILL = f"""\
 ---
@@ -144,7 +144,7 @@ def register_agy(link: Path) -> str:
     if not shutil.which("agy"):
         return "agy not found, skipped; run `orchmcp setup` again once it is installed"
     # Written by hand, not `agy mcp add`: that has no time-limit option, and agy stops every MCP call
-    # after 180 s, while orchmcp's `wait` may take 30 minutes. So timeoutSeconds goes in here.
+    # after 180 s, while orchmcp's `wait` may take 25 minutes. So timeoutSeconds goes in here.
     path = Path.home() / ".gemini" / "config" / "mcp_config.json"
     try:
         path = path.resolve()  # through a symlinked dotfile
@@ -168,11 +168,11 @@ def register_agy(link: Path) -> str:
                 entry["timeoutSeconds"] = CALL_TIMEOUT_S
                 _write(path, _dump_agy(data), _load_agy, old=text)
                 message = f"agy: registered already; added timeoutSeconds {CALL_TIMEOUT_S} to its entry in {path}"
-            elif timeout < 0 or timeout >= CALL_TIMEOUT_S:
+            elif timeout < 0 or timeout > MAX_WAIT_S:
                 message = "agy: already registered"
             else:
                 message = (f"agy: already registered in {path}, but timeoutSeconds is {timeout}: calls stop after {timeout} s "
-                           f"while `wait` may take 1800 s; raise it in {path}")
+                           f"while `wait` may take {MAX_WAIT_S} s; raise it in {path}")
         else:
             servers["orchmcp"] = agy_entry(link)
             _write(path, _dump_agy(data), _load_agy, old=text)

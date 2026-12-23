@@ -1122,7 +1122,7 @@ class Setup(unittest.TestCase):
 
     def test_agy_existing_timeouts_and_other_servers_left_alone(self):
         self.tool("agy")
-        for timeout, want in ((180, "calls stop after 180 s"), (1860, "agy: already registered"),
+        for timeout, want in ((180, "calls stop after 180 s"), (1500, "calls stop after 1500 s"), (1860, "agy: already registered"),
                               (3600, "agy: already registered"), (-1, "agy: already registered")):
             before = self.write_agy({"mcpServers": {"orchmcp": {
                 "command": str(self.link), "args": ["mcp"], "timeoutSeconds": timeout}}})
@@ -1130,7 +1130,7 @@ class Setup(unittest.TestCase):
             self.assertEqual((code, self.agy_path.read_text()), (0, before), timeout)
             self.assertIn(want, out, timeout)
             if 0 < timeout < 1860:
-                self.assertIn("1800 s", out)
+                self.assertIn("may take 1500 s", out)
                 self.assertIn(str(self.agy_path), out)
         before = self.write_agy({"mcpServers": {"orchmcp": {"command": "/opt/other", "args": ["mcp"]}}})
         code, out = self.run_setup()
@@ -1710,6 +1710,61 @@ class Protocol(Base):
         self.assertIsNone(self.h.pane(job["pane"]))
         self.assertIn(("close", job["pane"]), self.h.calls)
         self.assertEqual(self.m.result("w1")["final"], "Updated greet and verified it.")
+
+    def test_wait_is_capped_below_claude_codes_idle_limit(self):
+        with mock.patch.object(self.m, "wait", return_value={"ready": [], "pending": []}) as wait:
+            mcp.call_tool(self.m, "wait", {"timeout_s": 3000})
+            mcp.call_tool(self.m, "delegate", {"task": "Fix greet", "wait": True, "timeout_s": 3000})
+        self.assertEqual(wait.call_args_list[0].args[2], 1500)
+        self.assertEqual(wait.call_args_list[1].kwargs["timeout_s"], 1500)
+
+    def _until(self, ok):
+        self.assertTrue(dsh.wait_for(ok, 5, 0.01))
+
+    def test_waiting_calls_report_progress_only_when_asked(self):
+        jid, pane = self.run_job()
+        for meta in ({"progressToken": 0}, {}):  # 0 is a valid token
+            out, release = io.StringIO(), threading.Event()
+            s = mcp.Server(self.m, out=out)
+            with mock.patch.object(mcp, "PROGRESS_S", 0.02), \
+                    mock.patch.object(self.m, "wait", side_effect=lambda *a, **k: release.wait(0.3) or {"ready": [], "pending": []}):
+                s._call(7, {"name": "wait", "arguments": {}, "_meta": meta})
+            msgs = [json.loads(l) for l in out.getvalue().splitlines()]
+            self.assertEqual(msgs[-1]["id"], 7)  # nothing after the answer
+            ticks = msgs[:-1]
+            if not meta:
+                self.assertEqual(ticks, [])
+                continue
+            self.assertGreater(len(ticks), 1)
+            self.assertEqual({(t["method"], t["params"]["progressToken"]) for t in ticks}, {("notifications/progress", 0)})
+            values = [t["params"]["progress"] for t in ticks]
+            self.assertEqual(values, sorted(set(values)))  # must increase
+
+    def test_cancelled_wait_leaves_the_report_for_the_next_one(self):
+        jid, pane = self.run_job()
+        sid = self.a.boot(pane)
+        self.m.tick()
+        out = io.StringIO()
+        s = mcp.Server(self.m, out=out)
+        s.handle({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                  "params": {"name": "wait", "arguments": {"handles": [jid], "close": True}}})
+        self._until(lambda: self.m.waiters == 1)
+        with self.m.lock:  # it finishes just as the client gives up
+            s.handle({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}})
+            self.a.log[sid] += turn(1, final="Changed greet.")
+            self.m.tick()
+        self._until(lambda: not s._calls)
+        self.assertEqual((out.getvalue(), self.m.waiters), ("", 0))
+        self.assertFalse(self.m.jobs[jid]["delivered"])
+        self.assertIsNotNone(self.h.pane(pane))
+        self.assertEqual(self.m.wait([jid], timeout_s=0)["ready"][0]["final"], "Changed greet.")
+
+    def test_cancelling_an_unknown_call_is_ignored(self):
+        out = io.StringIO()
+        s = mcp.Server(self.m, out=out)
+        for rid in (99, None, []):
+            s.handle({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": rid}})
+        self.assertEqual(out.getvalue(), "")
 
     def test_codex_initialize_sets_agent_and_thread_id(self):
         out = io.StringIO()

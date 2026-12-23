@@ -153,7 +153,7 @@ laptop:   agy / Claude Code / Codex ─▶ orchmcp ─▶ panes on the laptop
 3. Check them: `orchmcp machines`
 
    ```
-   workbox: ready; orchmcp 0.7.5; agents: claude, codex, opencode
+   workbox: ready; orchmcp 0.7.6; agents: claude, codex, opencode
    ```
 
 Then ask for it (*"on workbox"*), or give a role a home of its own: `[roles.reviewer]` `machine = "workbox"`.
@@ -174,7 +174,7 @@ What your main agent sees:
 | Tool | Does |
 |---|---|
 | `delegate(task, agent?, machine?, role?, model?, effort?, context?, files?, after?, cwd?, isolate?, diff?, share_conversation?, name?, wait?, auto_close?, reuse?)` | Starts a worker on a brief and returns a handle (`w1`) by default. Several calls can run in parallel. |
-| `wait(handles?, all?, timeout_s?, close?)` | Blocks until jobs finish, ask a question, or stop at a prompt (default timeout 600s). Returns the final message, changed files, model, time and token count when recorded. |
+| `wait(handles?, all?, timeout_s?, close?)` | Blocks until jobs finish, ask a question, or stop at a prompt (default timeout 600s, at most 1500s). Returns the final message, changed files, model, time and token count when recorded. |
 | `reply(handle, text, answers?)` | Answers a worker's question, or starts a follow-up turn in the same session. |
 | `answer_prompt(handle, choice)` | Passes on the option you chose in a prompt of the worker's agent, such as trusting a folder. |
 | `status()`, `result(handle, part)`, `cancel(handle)`, `close(handles?)` | List jobs, get the full final message, turn steps or screen, interrupt a turn, close panes. |

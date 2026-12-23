@@ -38,6 +38,10 @@ CANCEL_SETTLE_S = 8  # an interrupted agent that recorded no end of its turn, an
 INLINE_BRIEF_MAX = 100_000  # bytes; one argv string may not exceed 128 KiB on Linux
 
 
+class WaitCancelled(Exception):
+    """The client gave up on this `wait`."""
+
+
 @dataclass
 class Parent:
     """The agent that delegates: where it runs and how to reach it."""
@@ -303,13 +307,16 @@ class Manager:
             self.changed.notify_all()
             return job
 
-    def wait(self, ids: list[str] | None = None, all_: bool = False, timeout_s: float = 600, close: bool = False) -> dict:
+    def wait(self, ids: list[str] | None = None, all_: bool = False, timeout_s: float = 600, close: bool = False,
+             cancelled: threading.Event | None = None) -> dict:
         deadline = self.clock() + max(0.0, float(timeout_s))
         with self.lock:
             sel = self._select(ids)
             self.waiters += 1
             try:
                 while True:
+                    if cancelled and cancelled.is_set():  # nobody reads the answer: leave the reports for the next wait
+                        raise WaitCancelled
                     ready = [j for j in sel if self._reportable(j)]
                     busy = [j for j in sel if j["status"] in RUNNING and j not in ready]
                     if ready and (not all_ or not busy):

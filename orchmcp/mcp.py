@@ -8,11 +8,16 @@ import os
 import re
 import sys
 import threading
+import time
 import traceback
+from contextlib import contextmanager
 
 from . import __version__, context, workers
-from .jobs import JobError, Manager, Parent, _log
+from .config import MAX_WAIT_S
+from .jobs import JobError, Manager, Parent, WaitCancelled, _log
 from .machines import offers
+
+PROGRESS_S = 30  # how often a waiting call says it is alive, if the client asked for progress
 
 PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 
@@ -55,7 +60,7 @@ TOOLS = [
             "properties": {
                 "handles": {"type": "array", "items": {"type": "string"}},
                 "all": {"type": "boolean"},
-                "timeout_s": {"type": "number", "default": 600},
+                "timeout_s": {"type": "number", "default": 600, "description": f"max {MAX_WAIT_S}"},
                 "close": {"type": "boolean"},
             },
         },
@@ -197,20 +202,21 @@ def _fmt_wait(r: dict) -> str:
     return "\n\n".join(out)
 
 
-def call_tool(m: Manager, name: str, a: dict) -> str:
+def call_tool(m: Manager, name: str, a: dict, cancelled: threading.Event | None = None) -> str:
     if name == "delegate":
-        t = min(float(a.get("timeout_s") or 600), 1800) if a.get("wait") else None
+        t = min(float(a.get("timeout_s") or 600), MAX_WAIT_S) if a.get("wait") else None
         auto_close = bool(a.get("auto_close"))
         v = m.delegate(a.get("task", ""), a.get("context", ""), a.get("files"), a.get("after"), a.get("cwd"),
                        bool(a.get("isolate")), a.get("diff"), a.get("share_conversation"), a.get("name"),
                        a.get("agent"), a.get("role"), a.get("model"), a.get("effort"), a.get("machine"),
                        auto_close=auto_close, reuse=a.get("reuse"))
         if t is not None:
-            return _fmt_wait(m.wait([v["id"]], all_=True, timeout_s=t, close=auto_close))
+            return _fmt_wait(m.wait([v["id"]], all_=True, timeout_s=t, close=auto_close, cancelled=cancelled))
         return fmt_job(v)
     if name == "wait":
-        t = min(float(a.get("timeout_s") or 600), 1800)
-        return _fmt_wait(m.wait(a.get("handles"), bool(a.get("all")), t, close=bool(a.get("close"))))
+        t = min(float(a.get("timeout_s") or 600), MAX_WAIT_S)
+        return _fmt_wait(m.wait(a.get("handles"), bool(a.get("all")), t, close=bool(a.get("close")),
+                                cancelled=cancelled))
     if name == "reply":
         return fmt_job(m.reply(a["handle"], a.get("text", ""), a.get("answers")))
     if name == "answer_prompt":
@@ -251,6 +257,7 @@ class Server:
         self.inp = inp or sys.stdin
         self.out = out or sys.stdout
         self.out_lock = threading.Lock()
+        self._calls: dict[str | int, threading.Event] = {}  # calls now running; set = the client cancelled it
 
     def send(self, msg: dict) -> None:
         with self.out_lock:
@@ -289,7 +296,13 @@ class Server:
         elif method == "tools/call" and self.inside_worker:
             self.reply(mid, {"content": [{"type": "text", "text": "orchmcp is off inside its own workers; do the work yourself"}], "isError": True})
         elif method == "tools/call":
+            if isinstance(mid, (str, int)):  # before the thread starts, so a cancellation right behind it is not missed
+                self._calls[mid] = threading.Event()
             threading.Thread(target=self._call, args=(mid, params), daemon=True).start()
+        elif method == "notifications/cancelled":
+            rid = params.get("requestId")
+            if isinstance(rid, (str, int)) and (call := self._calls.get(rid)):
+                call.set()
         elif method == "ping":
             self.reply(mid, {})
         elif mid is not None and not method.startswith("notifications/"):
@@ -313,10 +326,35 @@ class Server:
                 self._start_monitor(mgr, self._serving)
             return mgr
 
+    @contextmanager
+    def _progress(self, params: dict, cancelled: threading.Event | None):
+        """Report progress while a call waits, so the client does not take the silence for a dead server."""
+        meta, args = params.get("_meta"), params.get("arguments") or {}
+        token = meta.get("progressToken") if isinstance(meta, dict) else None
+        waits = params.get("name") == "wait" or params.get("name") == "delegate" and args.get("wait")
+        if not waits or not isinstance(token, (str, int)):
+            yield
+            return
+        done, start = threading.Event(), time.monotonic()
+
+        def tick():
+            while not done.wait(PROGRESS_S) and not (cancelled and cancelled.is_set()):
+                self.send({"jsonrpc": "2.0", "method": "notifications/progress",
+                           "params": {"progressToken": token, "progress": round(time.monotonic() - start, 3)}})
+
+        t = threading.Thread(target=tick, daemon=True)
+        t.start()
+        try:
+            yield
+        finally:
+            done.set()
+            t.join()  # no progress may follow the answer
+
     def _call(self, mid, params: dict) -> None:
         name, args = params.get("name", ""), params.get("arguments") or {}
         meta = params.get("_meta")
         mgr, sid = self.m, None
+        cancelled = self._calls.get(mid)
         if isinstance(meta, dict):
             if self.is_agy:
                 keys = ("antigravity.google/root_conversation_id", "antigravity.google/conversation_id")
@@ -329,8 +367,11 @@ class Server:
             elif sid:
                 mgr.parent.session_id = sid  # for Codex, the state path and brief dir stay as constructed
             mgr.caller.session = sid
-            text = call_tool(mgr, name, args)
+            with self._progress(params, cancelled):
+                text = call_tool(mgr, name, args, cancelled)
             self.reply(mid, {"content": [{"type": "text", "text": text}], "isError": False})
+        except WaitCancelled:
+            pass  # a cancelled request gets no answer
         except (JobError, KeyError, TypeError, ValueError, RuntimeError, OSError) as e:
             msg = f"missing argument {e}" if isinstance(e, KeyError) else str(e)
             self.reply(mid, {"content": [{"type": "text", "text": msg}], "isError": True})
@@ -339,6 +380,7 @@ class Server:
             self.reply(mid, {"content": [{"type": "text", "text": f"orchmcp error: {type(e).__name__}: {e}"}], "isError": True})
         finally:
             mgr.caller.session = None
+            self._calls.pop(mid, None)
 
     def _start_monitor(self, mgr: Manager, stop: threading.Event) -> None:
         threading.Thread(target=mgr.run_monitor, args=(stop,), daemon=True).start()
