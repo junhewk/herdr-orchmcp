@@ -46,7 +46,8 @@ result(handle, part?)
 cancel(handle)
 close(handles?)
 ```
-- For one job, set `wait=True, auto_close=True`.
+- Split work into small independent tasks and start them all at once; `after` only for real dependencies.
+- Follow the `next:` line of each receipt. Only if one job is all there is, set `wait=True, auto_close=True`.
 - Set `close=True` on `wait` to collect and close.
 - Use `reuse=True` for sequential tasks.
 - Default to `share_conversation=False`.

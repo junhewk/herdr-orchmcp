@@ -17,7 +17,7 @@ from orchmcp import __version__, cli, context, dsh, mcp, setup, workers  # noqa:
 from orchmcp.compat import tomllib  # noqa: E402
 from orchmcp.config import load_config  # noqa: E402
 from orchmcp.herdr import HerdrError  # noqa: E402
-from orchmcp.jobs import DshAdapter, JobError, Manager, Parent  # noqa: E402
+from orchmcp.jobs import DshAdapter, JobError, Manager, Parent, WaitCancelled  # noqa: E402
 
 
 class FakeHerdr:
@@ -1425,6 +1425,57 @@ class Wake(Base):
         self.m.tick()
         self.assertEqual(self.prompts(), [])
 
+    def _wait_in_background(self, handles):
+        """A `wait` that stays open, as Claude Code leaves one running once it moved it to the background."""
+        stop = threading.Event()
+        def run():
+            try:
+                self.m.wait(handles, timeout_s=600, cancelled=stop)
+            except WaitCancelled:
+                pass
+        t = threading.Thread(target=run)
+        t.start()
+        def end():
+            stop.set()
+            with self.m.lock:
+                self.m.changed.notify_all()
+            t.join(5)
+        self.addCleanup(end)
+        self.assertTrue(dsh.wait_for(lambda: self.m.waiters, 5, 0.01))
+        return end
+
+    def test_a_wait_for_one_job_does_not_silence_the_others(self):
+        other, _ = self.run_job()
+        self._wait_in_background([other])
+        jid = self.finish()
+        self.clock.t += 5
+        self.m.tick()
+        self.assertEqual(len(self.prompts()), 1)
+        self.assertIn(f"{jid} done", self.prompts()[0][2])
+        self.assertNotIn(f"{other} ", self.prompts()[0][2])
+
+    def test_no_wake_for_a_job_an_open_wait_will_report(self):
+        slow, _ = self.run_job()
+        jid, pane = self.run_job()
+        sid = self.a.boot(pane)
+        self.m.tick()
+        with self.m.lock:
+            self.m._awaited.append({slow, jid})  # e.g. all=true: it holds the finished one back too
+        self.a.log[sid] += turn(1, final="ok")
+        self.m.tick()
+        self.clock.t += 5
+        self.m.tick()
+        self.m.tick()
+        self.assertEqual(self.prompts(), [])
+
+    def test_a_closed_wait_leaves_the_twin_open(self):
+        jid, _ = self.run_job()
+        end = self._wait_in_background([jid])
+        with self.m.lock:
+            self.m._awaited.append({jid})
+        end()
+        self.assertEqual((self.m.waiters, self.m._awaited), (0, [{jid}]))
+
     def test_unknown_requester_gets_notification(self):
         self.h.agent_state.pop("w1:p1")
         self.finish()
@@ -1681,9 +1732,32 @@ class Protocol(Base):
         self.assertTrue(msgs[1]["result"]["isError"])
         self.assertIn("unknown job", msgs[1]["result"]["content"][0]["text"])
 
-    def test_payload_stays_under_2800_bytes(self):
+    def test_payload_stays_under_3200_bytes(self):
         size = len(mcp.INSTRUCTIONS) + len(json.dumps(mcp.tools(self.m)))
-        self.assertLess(size, 2800)
+        self.assertLess(size, 3200)
+
+    def test_receipts_say_what_to_do_next(self):
+        first = mcp.call_tool(self.m, "delegate", {"task": "Fix greet"}).splitlines()[-1]
+        self.assertTrue(first.startswith("next: start other independent work now (3 free here), then end your turn"), first)
+        for _ in range(4):  # one more than fits: it queues
+            last = mcp.call_tool(self.m, "delegate", {"task": "Fix greet"}).splitlines()[-1]
+        self.assertTrue(last.startswith("next: end your turn"), last)
+        open_ = mcp.call_tool(self.m, "wait", {"timeout_s": 0})
+        self.assertIn("still open: w1 starting", open_)
+        self.assertIn("\nnext: end your turn", open_)
+        self.cfg["wake"]["enabled"] = False  # nothing would wake it
+        self.assertIn("\nnext: wait", mcp.call_tool(self.m, "wait", {"timeout_s": 0}))
+
+    def test_free_slots_counts_what_a_new_job_could_take(self):
+        jid, pane = self.run_job()
+        self.assertEqual(self.m.free_slots(), 3)
+        sid = self.a.boot(pane)
+        self.m.tick()
+        self.a.log[sid] += turn(1, final="ok")
+        self.m.tick()
+        self.assertEqual(self.m.free_slots(), 3)  # its report is not collected, so the pane stays
+        self.assertNotIn("next:", mcp.call_tool(self.m, "wait", {}))  # nothing is open any more
+        self.assertEqual(self.m.free_slots(), 4)
 
     def test_delegate_wait_and_auto_close_return_the_result_in_one_call(self):
         out = io.StringIO()

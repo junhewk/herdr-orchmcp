@@ -21,8 +21,10 @@ PROGRESS_S = 30  # how often a waiting call says it is alive, if the client aske
 
 PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 
-INSTRUCTIONS = ("Delegate self-contained tasks to herdr workers in parallel. Use after for dependencies, "
-                "wait for reports, reply for follow-ups, and close when done.")
+INSTRUCTIONS = ("Delegate self-contained tasks to herdr workers. Split work into small independent tasks and start them "
+                "all in one message (isolate if they edit the same repo); after is only for real dependencies. "
+                "Follow each receipt's next line. While a worker or reviewer runs, start other work or check finished work. "
+                "Rerun a worker's checks only for a gap or contradiction. reply for follow-ups, close when done.")
 
 TOOLS = [
     {
@@ -54,7 +56,7 @@ TOOLS = [
     },
     {
         "name": "wait",
-        "description": "Collect reports or questions.",
+        "description": "Collect reports or questions. Calls after it in the same message may be held until it returns: put it last.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -202,9 +204,21 @@ def _fmt_wait(r: dict) -> str:
     return "\n\n".join(out)
 
 
+def _timeout(a: dict) -> float:
+    t = a.get("timeout_s")
+    return min(600.0 if t is None else float(t), MAX_WAIT_S)  # 0 means: only look
+
+
+def _next(m: Manager) -> str:
+    """What the requester should do now. Said here, where it decides, as it tends to start one worker and sit in `wait`."""
+    free = m.free_slots()
+    more = f"start other independent work now ({free} free here), then " if free else ""
+    return f"next: {more}" + ("end your turn; you are woken with results. Don't wait or poll." if m.wakes() else "wait without handles: it returns with the first result.")
+
+
 def call_tool(m: Manager, name: str, a: dict, cancelled: threading.Event | None = None) -> str:
     if name == "delegate":
-        t = min(float(a.get("timeout_s") or 600), MAX_WAIT_S) if a.get("wait") else None
+        t = _timeout(a) if a.get("wait") else None
         auto_close = bool(a.get("auto_close"))
         v = m.delegate(a.get("task", ""), a.get("context", ""), a.get("files"), a.get("after"), a.get("cwd"),
                        bool(a.get("isolate")), a.get("diff"), a.get("share_conversation"), a.get("name"),
@@ -212,13 +226,12 @@ def call_tool(m: Manager, name: str, a: dict, cancelled: threading.Event | None 
                        auto_close=auto_close, reuse=a.get("reuse"))
         if t is not None:
             return _fmt_wait(m.wait([v["id"]], all_=True, timeout_s=t, close=auto_close, cancelled=cancelled))
-        return fmt_job(v)
+        return f"{fmt_job(v)}\n{_next(m)}"
     if name == "wait":
-        t = min(float(a.get("timeout_s") or 600), MAX_WAIT_S)
-        return _fmt_wait(m.wait(a.get("handles"), bool(a.get("all")), t, close=bool(a.get("close")),
-                                cancelled=cancelled))
+        r = m.wait(a.get("handles"), bool(a.get("all")), _timeout(a), close=bool(a.get("close")), cancelled=cancelled)
+        return _fmt_wait(r) + (f"\n{_next(m)}" if r["pending"] else "")
     if name == "reply":
-        return fmt_job(m.reply(a["handle"], a.get("text", ""), a.get("answers")))
+        return f"{fmt_job(m.reply(a['handle'], a.get('text', ''), a.get('answers')))}\n{_next(m)}"
     if name == "answer_prompt":
         v = m.answer_prompt(a["handle"], a["choice"])
         return fmt_job(v) + f"\nchosen in its prompt: {v['prompt_answer']}. Call wait."

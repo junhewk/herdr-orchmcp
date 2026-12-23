@@ -187,6 +187,7 @@ class Manager:
         self.lock = threading.RLock()
         self.changed = threading.Condition(self.lock)
         self.waiters = 0
+        self._awaited: list[set[str]] = []  # the jobs each open `wait` will report
         self._reusing: set[str] = set()
         self._auto_closing: set[str] = set()
         self._workers: dict[str, workers.Worker] = {}
@@ -313,6 +314,8 @@ class Manager:
         with self.lock:
             sel = self._select(ids)
             self.waiters += 1
+            awaited = {j["id"] for j in sel}
+            self._awaited.append(awaited)
             try:
                 while True:
                     if cancelled and cancelled.is_set():  # nobody reads the answer: leave the reports for the next wait
@@ -339,6 +342,7 @@ class Manager:
                 self._auto_closing.update(to_close)
             finally:
                 self.waiters -= 1
+                self._awaited = [w for w in self._awaited if w is not awaited]  # by identity: two waits may be alike
         if to_close:
             try:
                 self.close(to_close)
@@ -1091,8 +1095,9 @@ class Manager:
         if not self.cfg["wake"]["enabled"] or not self.parent.pane:
             self.wake_due = None
             return
-        pending = [j for j in self.jobs.values() if self._reportable(j)]
-        if not pending or self.waiters:
+        # A `wait` in the background for one job must not keep the others' reports from the requester.
+        pending = [j for j in self.jobs.values() if self._reportable(j) and not any(j["id"] in w for w in self._awaited)]
+        if not pending:
             self.wake_due = None
             return
         sig = ",".join(f"{j['id']}:{j['status']}:{(j['result'] or {}).get('turn', '')}" for j in pending)
@@ -1146,6 +1151,17 @@ class Manager:
 
     def _live_count(self) -> int:
         return sum(1 for j in self.jobs.values() if j["status"] in LIVE and j["pane"] and not j["machine"])
+
+    def wakes(self) -> bool:
+        """Whether results reach the requester by themselves once it ends its turn."""
+        return bool(self.cfg["wake"]["enabled"] and self.parent.pane)
+
+    def free_slots(self) -> int:
+        """Workers that could start here at once; collected, finished ones make room, queued ones come first."""
+        with self.lock:
+            taken = sum(1 for j in self.jobs.values() if not j["machine"] and (
+                j["status"] == "queued" or j["status"] in LIVE and j["pane"] and not (j["status"] in FINISHED and j["delivered"])))
+            return max(0, int(self.cfg["worker"]["max_live"]) - taken)
 
     def _evict(self) -> bool:
         """Close the oldest collected, finished worker to free a pane slot."""

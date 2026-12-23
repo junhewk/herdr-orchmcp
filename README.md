@@ -67,7 +67,9 @@ short tool reference when needed and can skip reading the individual MCP JSON sc
 
 If your main agent ends its turn while workers run, orchmcp types
 `[orchmcp] w1 done. Call the orchmcp wait tool to collect.` into its pane once results are ready and
-it is idle.
+it is idle. That is the fast way to work: start every independent task at once and let the main agent end its turn.
+Each receipt has a `next:` line that tells it so, with the number of free panes. An open `wait` holds back only the
+wake-ups for the jobs it waits for.
 
 agy also works as the main agent with `agy --server`. When the shared server has no pane ID, orchmcp
 keeps jobs separate per conversation and finds the requester's pane and workspace through `herdr agent list`.
@@ -153,7 +155,7 @@ laptop:   agy / Claude Code / Codex ─▶ orchmcp ─▶ panes on the laptop
 3. Check them: `orchmcp machines`
 
    ```
-   workbox: ready; orchmcp 0.7.6; agents: claude, codex, opencode
+   workbox: ready; orchmcp 0.7.7; agents: claude, codex, opencode
    ```
 
 Then ask for it (*"on workbox"*), or give a role a home of its own: `[roles.reviewer]` `machine = "workbox"`.
@@ -173,8 +175,8 @@ What your main agent sees:
 
 | Tool | Does |
 |---|---|
-| `delegate(task, agent?, machine?, role?, model?, effort?, context?, files?, after?, cwd?, isolate?, diff?, share_conversation?, name?, wait?, auto_close?, reuse?)` | Starts a worker on a brief and returns a handle (`w1`) by default. Several calls can run in parallel. |
-| `wait(handles?, all?, timeout_s?, close?)` | Blocks until jobs finish, ask a question, or stop at a prompt (default timeout 600s, at most 1500s). Returns the final message, changed files, model, time and token count when recorded. |
+| `delegate(task, agent?, machine?, role?, model?, effort?, context?, files?, after?, cwd?, isolate?, diff?, share_conversation?, name?, wait?, auto_close?, reuse?)` | Starts a worker on a brief and returns a handle (`w1`) by default. Start independent tasks together; the receipt's `next:` line says how many panes are free. |
+| `wait(handles?, all?, timeout_s?, close?)` | Blocks until jobs finish, ask a question, or stop at a prompt (default timeout 600s, at most 1500s; 0 only looks). Returns the final message, changed files, model, time and token count when recorded. |
 | `reply(handle, text, answers?)` | Answers a worker's question, or starts a follow-up turn in the same session. |
 | `answer_prompt(handle, choice)` | Passes on the option you chose in a prompt of the worker's agent, such as trusting a folder. |
 | `status()`, `result(handle, part)`, `cancel(handle)`, `close(handles?)` | List jobs, get the full final message, turn steps or screen, interrupt a turn, close panes. |

@@ -88,6 +88,7 @@ checks and a report without preambles. `files` accepts `path:start-end` hints. A
 header. Conversation digests are opt-in (`share_conversation = false`).
 
 - `delegate` returns a handle. With `wait=true`, it collects in the same call. `auto_close=true` closes the finished pane on collection.
+- `delegate`, `reply` and a `wait` with jobs still open end with a `next:` line (after Orca's receipts): start other independent work, with the number of free panes here, then end the turn, or `wait` if nothing can wake the requester. `timeout_s=0` only looks.
 - `reuse="auto"` sends a short follow-up brief to the latest eligible worker or starts one if none
   qualifies. A handle selects a specific worker. Reuse needs an open, collected worker with matching
   agent, role, model, effort, folder and machine. Workers in `isolate` worktrees or with open `after`
@@ -137,7 +138,7 @@ and `mcp(orchmcp/answer_prompt)` to `ask`. Existing orchmcp deny rules take prec
    - an ended turn at or after `target` becomes `done` with its result (`cancelled` if an interrupt was requested);
    - a new turn started by hand in a done pane becomes `working` again.
 4. **queued:** start the job once its dependencies are done and fewer than `max_live` panes are open. If no slot is free, first close the oldest collected job's pane.
-5. **wake:** wait `delay_s` after the first new result. Then, if nobody is in `wait` and the requester pane is idle, `agent prompt` it once per set of results. A requester that isn't an agent gets a herdr notification instead.
+5. **wake:** wait `delay_s` after the first new result. Then, if the requester pane is idle, `agent prompt` it once per set of results. Jobs that an open `wait` will report are left out; the others are not held back by it. A requester that isn't an agent gets a herdr notification instead.
 
 ## Done when (met 2026-12-19)
 
@@ -156,4 +157,5 @@ and `mcp(orchmcp/answer_prompt)` to `ask`. Existing orchmcp deny rules take prec
 - v0.7.4 (2026-12-20): token-efficient MCP schemas, briefs and caps, single-call `delegate(wait, auto_close, reuse)` and `wait(close)`, per-job/session token accounting, worker guardrails (Codex disables `orchmcp` MCP; agy runs `--no-server` with private 0600 settings; Claude disallows `Agent`), and full agy orchestration (`agy --server` per-conversation isolation + `herdr agent list` pane/workspace resolution, managed agy skill, safe permission setup).
 - v0.7.5 (2026-12-22): messages between agents are passed on whole: reports, `after` results, diffs, blocked and failure screens, digest messages. Caps apply only if the user sets them. A follow-up over 100 kB is handed over as a file. Unit tests only.
 - v0.7.6 (2026-12-23): `wait` is capped at 1500 s, reports progress and can be cancelled without losing a report. Live with Claude Code 2.1.357 at a 10 s idle limit and a stand-in for the wait: a silent 30 s wait is aborted, a 50 s wait with progress returns. Cancellation: unit tests only.
-- 249 unit tests: `python3 -m unittest tests.test_jobs tests.test_workers tests.test_machines`.
+- v0.7.7 (2026-12-23): faster delegation. In a 33-hour session, 1.8 workers ran on average while any did, though 4 fit: the requester started one, then sat in `wait`. New: `next:` lines, instructions to run work in parallel, wake-ups not silenced by a `wait` for another job, and `timeout_s=0` (it waited 600 s). Unit tests only; the speed-up is not measured yet.
+- 254 unit tests: `python3 -m unittest tests.test_jobs tests.test_workers tests.test_machines`.
