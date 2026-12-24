@@ -12,6 +12,7 @@ results, no screen reading, and no CLI output to parse.
 - No headless workers: every worker is an interactive session you can watch or take over.
 - No scheduler: the main agent decides what runs, or asks a planner. `after` covers ordering between jobs.
 - No nesting. The MCP server refuses tool calls from workers marked with `ORCHMCP_JOB`.
+- No push to split work. The main agent does the work and calls others for a review or a local model (decided 2026-12-24, see "Why one call").
 - No deciding prompts that are the user's (trust, permissions). `answer_prompt` only passes on what the user chose.
 - No automatic merging of `isolate` worktrees.
 - No copying of files between machines: that is git's job.
@@ -87,14 +88,24 @@ MCP schemas and briefs are compact. With `[worker]` `lean = true`, the brief ask
 checks and a report without preambles. `files` accepts `path:start-end` hints. A cut patch gets a `git diff --stat`
 header. Conversation digests are opt-in (`share_conversation = false`).
 
-- `delegate` returns a handle. With `wait=true`, it collects in the same call. `auto_close=true` closes the finished pane on collection.
-- `delegate`, `reply` and a `wait` with jobs still open end with a `next:` line (after Orca's receipts): start other independent work, with the number of free panes here, then end the turn, or `wait` if nothing can wake the requester. `timeout_s=0` only looks.
+- `delegate` waits up to 1500 s, returns the report and closes the finished pane. `auto_close=false` keeps it open. `wait=false` returns a handle at once, for jobs side by side; the pane then stays open unless `auto_close=true`.
+- **Reviews happen once.** The `reviewer` role is told so, and to report only what breaks. Its report ends with a `next:` line: fix it yourself, no second review unless the fix is large.
+- `delegate`, `reply` and a `wait` with jobs still open end with a `next:` line (after Orca's receipts): go on with your own work, then end the turn, or `wait` if nothing can wake the requester. `timeout_s=0` only looks.
 - `reuse="auto"` sends a short follow-up brief to the latest eligible worker or starts one if none
   qualifies. A handle selects a specific worker. Reuse needs an open, collected worker with matching
   agent, role, model, effort, folder and machine. Workers in `isolate` worktrees or with open `after`
   dependents are ineligible. Reviewer jobs and calls with `isolate` or `after` need fresh workers.
   `[worker]` `max_reuses` defaults to 3.
 - `wait(close=true)` closes finished panes as it collects them. The default timeout is 600 s, capped at 1500 s: Claude Code aborts a call after 1800 s without an answer or progress. If the client sends a `progressToken`, a waiting call reports progress every 30 s. A cancelled wait ends without marking reports as delivered. Reports, `after` results, diffs and blocked screens are passed on whole. `chars`, `result_chars`, `dependency_chars` and `diff_chars` are caps only if the user sets them.
+
+- `wait(all=true)` returns early if the rest is queued and finished, uncollected workers hold every pane.
+- `isolate` worktrees are put in the repository's main folder even if `cwd` is a worktree itself, and start from the commit of `cwd`.
+
+## Why one call
+
+Measured on 2026-12-24 in one real project (35 hours, 117 jobs): 36 jobs built something, 43 reviewed and 36 fixed what reviews found. On average 1.6
+workers ran at once, and the main agent waited about 6 hours. One feature took 37 minutes to build and about 90 more in review rounds. A role
+that coordinated workers (`lead`) was built and dropped the same day: with six workers it used 2.2 times the tokens of one worker on the same task.
 
 ## Short sessions
 
@@ -106,6 +117,18 @@ Every model request carries the whole session, so its cost grows with the steps 
 - **Brake:** after `[worker]` `max_sessions` the job ends `failed` with the last handover as its message.
 - **Follow-ups:** `reply` to a `done` job whose session has reached `max_steps` starts a fresh session with the brief, the last report and the message. Such a worker isn't eligible for `reuse`. Questions are always answered in the session that asked.
 - Only agents with `counts_steps` (Claude) do this. Another needs a record that tells steps apart, and has to take a message mid-turn.
+
+## Reports
+
+A report is never cut unless the user sets a cap. The worker itself writes the short part, so it is complete. `split_report` takes what is below a
+`DETAILS:` line to `<job>-details-<session>.<turn>.md` next to the briefs. The requester, and jobs that name it in `after` on this machine, get the short part and the path;
+`result` has all of it. Without the line, or without text above it, the report is passed on whole.
+
+## Panes
+
+`[worker]` `place = "here"`: the first worker splits the requester's pane, later ones the largest pane of a worker, to the right if both halves keep 70
+columns, else down if they keep 16 rows. Without room, or beyond `per_tab`, they go to a `<label> workers` tab. The label is the requester's folder. Herdr's agent
+name is `<label>-<job>`, with the session's tag in between if another requester in the same folder has taken it.
 
 ## Data model
 

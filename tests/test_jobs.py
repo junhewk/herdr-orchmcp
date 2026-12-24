@@ -28,11 +28,13 @@ class FakeHerdr:
         self.tabs = 1
         self.calls = []
         self.screen = "worker screen"
+        self.sizes = {"w1:p1": (182, 74)}
 
     def _pane(self, tab):
         self.n += 1
         pid = f"w1:p{self.n}"
         self.panes[pid] = {"tab": tab}
+        self.sizes[pid] = (182, 74)
         return pid
 
     def agents(self):
@@ -42,7 +44,14 @@ class FakeHerdr:
         return getattr(self, "saved", [])
 
     def pane(self, p):
-        return self.panes.get(p)
+        return self.panes.get(p) and {**self.panes[p], "tab_id": self.panes[p]["tab"]}
+
+    def layout(self, p):
+        tab = self.panes[p]["tab"]
+        return {q: self.sizes[q] for q, v in self.panes.items() if v["tab"] == tab}
+
+    def label(self, p, text):
+        self.calls.append(("label", p, text))
 
     def pids(self, p):
         return {int(p.split("p")[-1]) * 100}
@@ -61,7 +70,10 @@ class FakeHerdr:
         if p not in self.panes:
             raise HerdrError("pane_not_found", p)
         self.calls.append(("split", p, direction))
-        return self._pane(self.panes[p]["tab"])
+        self.env = env or {}
+        new, (w, h) = self._pane(self.panes[p]["tab"]), self.sizes[p]
+        self.sizes[p] = self.sizes[new] = (w // 2, h) if direction == "right" else (w, h // 2)
+        return new
 
     def close(self, p):
         self.calls.append(("close", p))
@@ -219,7 +231,8 @@ class JobFlow(Base):
     def test_delegate_starts_visible_worker_with_brief_as_first_prompt(self):
         jid, pane = self.run_job(task="Make greet say hello", context_notes="keep it short", files=["greet.py"])
         self.assertEqual(jid, "w1")
-        self.assertIn(("tab", "orchmcp"), self.h.calls)
+        self.assertIn(("split", "w1:p1", "right"), self.h.calls)  # where the requester is
+        self.assertIn(("label", pane, "repo w1"), self.h.calls)
         run = [c for c in self.h.calls if c[0] == "run"][0]
         self.assertTrue(run[2].startswith('dsh-tui -- "$(cat '))
         brief = Path(self.m.jobs[jid]["brief"]).read_text()
@@ -232,7 +245,7 @@ class JobFlow(Base):
         self.a.boot(pane)
         self.m.tick()
         self.assertEqual(self.m.jobs[jid]["status"], "working")
-        self.assertIn(("rename", pane, "orchmcp-w1"), self.h.calls)
+        self.assertIn(("rename", pane, "repo-w1"), self.h.calls)
 
     def test_done_turn_returns_exact_final_message_and_files(self):
         jid, pane = self.run_job()
@@ -300,6 +313,7 @@ class JobFlow(Base):
             if state == "cancelled":
                 self.m.cancel(jid)
             self.a.log[sid] += events
+            self.h.agent_state[pane]["agent_status"] = "idle"
         jid, pane = self.run_job(task="Requires approval", agent="codex")
         jobs["blocked"] = (jid, pane)
         self.h.agent_state[pane] = {"pane_id": pane, "agent": "codex", "agent_status": "blocked"}
@@ -538,8 +552,85 @@ class JobFlow(Base):
         self.assertIn(("close", p1), self.h.calls)
         self.assertEqual(self.m.jobs[j2]["status"], "starting")
 
-    def test_grid_placement(self):
+    def test_workers_share_the_requesters_tab_while_there_is_room(self):
         self.cfg["worker"]["max_live"] = 8
+        for i in range(5):
+            self.m.delegate(f"t{i}")
+        kinds = [c for c in self.h.calls if c[0] in ("tab", "split")]
+        self.assertEqual(kinds, [("split", "w1:p1", "right"), ("split", "w1:p2", "down"), ("split", "w1:p2", "down"),
+                                 ("split", "w1:p3", "down"), ("tab", "repo workers")])
+        self.assertEqual(self.h.sizes["w1:p1"], (91, 74))  # split once only
+
+    def test_two_requesters_in_one_folder_have_different_names(self):
+        def rename(p, name):
+            if name == "repo-w1":
+                raise HerdrError("agent_name_taken", name)
+            self.h.calls.append(("rename", p, name))
+        self.h.rename = rename
+        jid, pane = self.run_job(name="fix")
+        self.a.boot(pane)
+        self.m.tick()
+        self.assertIn(("rename", pane, f"repo-{self.m.tag}-w1"), self.h.calls)
+        self.assertIn(("label", pane, f"repo-{self.m.tag} w1 · fix"), self.h.calls)
+
+    def test_no_room_beside_a_small_requester(self):
+        self.h.sizes["w1:p1"] = (100, 30)
+        self.run_job()
+        self.assertIn(("tab", "repo workers"), self.h.calls)
+
+    def test_waiting_for_all_does_not_hang_when_the_rest_needs_the_panes(self):
+        self.cfg["worker"]["max_live"] = 1
+        j1, p1 = self.run_job(task="a")
+        j2 = self.m.delegate("b")["id"]
+        sid = self.a.boot(p1)
+        self.m.tick()
+        self.assertFalse(self.m._stuck())  # j1 still runs
+        self.a.log[sid] += turn(1, final="ok")
+        self.m.tick()
+        self.assertEqual(self.m.jobs[j2]["status"], "queued")
+        with mock.patch.object(self.m.changed, "wait", side_effect=AssertionError("would hang")):
+            r = self.m.wait(all_=True, timeout_s=600)
+        self.assertEqual(([v["id"] for v in r["ready"]], [v["id"] for v in r["pending"]]), ([j1], [j2]))
+        self.m.tick()
+        self.assertEqual(self.m.jobs[j2]["status"], "starting")
+
+    def test_waiting_for_all_returns_what_holds_up_the_rest(self):
+        j1, _ = self.run_job(task="a")
+        self.m.delegate("b", after=[j1])
+        for status in ("question", "blocked"):
+            self.m.jobs[j1]["status"] = status
+            self.assertTrue(self.m._stuck(), status)
+        for status in ("working", "done", "failed"):  # these go on by themselves
+            self.m.jobs[j1]["status"] = status
+            self.assertFalse(self.m._stuck(), status)
+
+    def finished(self):
+        jid, pane = self.run_job(auto_close=True)
+        sid = self.a.boot(pane)
+        self.m.tick()
+        self.a.log[sid] += turn(1, final="ok")
+        self.m.tick()
+        return jid, pane
+
+    def test_a_pane_the_user_has_sent_on_stays_open(self):
+        jid, pane = self.finished()
+        with mock.patch.object(self.h, "agents", return_value={pane: {"agent_status": "working"}}), \
+                mock.patch("orchmcp.jobs.time.sleep"):
+            self.assertEqual(self.m.wait([jid], timeout_s=0)["ready"][0]["final"], "ok")
+        self.assertIsNotNone(self.h.pane(pane))
+
+    def test_a_report_is_not_lost_when_its_pane_cannot_be_closed(self):
+        jid, _ = self.finished()
+        with mock.patch.object(self.m, "close", side_effect=HerdrError("timeout", "x")):
+            self.assertEqual(self.m.wait([jid], timeout_s=0)["ready"][0]["final"], "ok")
+
+    def test_requesters_with_similar_keys_have_their_own_tags(self):
+        tags = {Manager(self.h, self.a, self.cfg, Parent(p, "w1", None, str(self.cwd), "Codex"), self.dir / "state").tag
+                for p in ("w1:p1", "w1:p2")}
+        self.assertEqual(len(tags), 2)
+
+    def test_grid_placement(self):
+        self.cfg["worker"].update(max_live=8, place="tab")
         for i in range(5):
             self.m.delegate(f"t{i}")
         kinds = [c for c in self.h.calls if c[0] in ("tab", "split")]
@@ -562,10 +653,19 @@ class JobFlow(Base):
         os.system(f"git -C {self.cwd} init -q && git -C {self.cwd} -c user.email=t@t -c user.name=t commit -q --allow-empty -m init")
         v = self.m.delegate("x", isolate=True)
         job = self.m.jobs[v["id"]]
-        self.assertTrue(job["cwd"].endswith(".orchmcp/worktrees/sess-1-w1"))
-        self.assertEqual(job["branch"], "orchmcp/sess-1/w1")
+        self.assertTrue(job["cwd"].endswith(f".orchmcp/worktrees/{self.m.tag}-w1"))
+        self.assertEqual(job["branch"], f"orchmcp/{self.m.tag}/w1")
         self.assertIn("separate git worktree", Path(job["brief"]).read_text())
         self.assertIn(".orchmcp/", (self.cwd / ".git" / "info" / "exclude").read_text())
+
+    def test_a_worktree_made_from_a_worktree_is_not_inside_it(self):
+        g = f"git -c user.email=t@t -c user.name=t -C"
+        os.system(f"{g} {self.cwd} init -q && {g} {self.cwd} commit -q --allow-empty -m init")
+        first = self.m.jobs[self.m.delegate("x", isolate=True)["id"]]["cwd"]
+        os.system(f"{g} {first} commit -q --allow-empty -m further")
+        second = self.m.jobs[self.m.delegate("y", isolate=True, cwd=first)["id"]]["cwd"]
+        self.assertEqual(Path(second).parent, Path(first).parent)
+        self.assertEqual(context.git(second, "log", "-1", "--format=%s").strip(), "further")  # but from its state
 
     def test_state_survives_restart(self):
         jid, pane = self.run_job()
@@ -602,7 +702,7 @@ class Reuse(Base):
         for n, reuse in enumerate(("auto", True, "w1"), start=1):
             with self.subTest(reuse=reuse), mock.patch.object(context, "diff", return_value="+new doc") as diff:
                 task = f"Update the docs ({n})"
-                text = mcp.call_tool(self.m, "delegate", {"task": task, "reuse": reuse, "context": "Use short examples",
+                text = mcp.call_tool(self.m, "delegate", {"task": task, "wait": False, "reuse": reuse, "context": "Use short examples",
                                                          "files": ["greet.py:1-2"], "diff": "HEAD"})
                 self.assertIn(f"{jid} working (reused)", text)
                 self.assertEqual(list(self.m.jobs), [jid])
@@ -1013,7 +1113,7 @@ class Setup(unittest.TestCase):
         installed = self.agy_skill.read_text()
         self.assertIn("name: orchmcp", installed.splitlines())
         self.assertIn(setup.AGY_SKILL_MARKER, installed.splitlines())
-        self.assertIn("wait=True, auto_close=True", installed)
+        self.assertIn("wait=False", installed)
         self.agy_skill.write_text(f"{setup.AGY_SKILL_MARKER}\nOld instructions\n")
         self.assertIn("skill updated", setup.register_agy(self.link))
         self.assertEqual(self.agy_skill.read_text(), installed)
@@ -1725,7 +1825,7 @@ class Protocol(Base):
     def test_tool_call_round_trip(self):
         out = io.StringIO()
         s = mcp.Server(self.m, out=out)
-        s._call(7, {"name": "delegate", "arguments": {"task": "Fix greet"}})
+        s._call(7, {"name": "delegate", "arguments": {"task": "Fix greet", "wait": False}})
         s._call(8, {"name": "reply", "arguments": {"handle": "w9", "text": "x"}})
         msgs = [json.loads(l) for l in out.getvalue().splitlines()]
         self.assertIn("w1 starting", msgs[0]["result"]["content"][0]["text"])
@@ -1737,27 +1837,37 @@ class Protocol(Base):
         self.assertLess(size, 3200)
 
     def test_receipts_say_what_to_do_next(self):
-        first = mcp.call_tool(self.m, "delegate", {"task": "Fix greet"}).splitlines()[-1]
-        self.assertTrue(first.startswith("next: start other independent work now (3 free here), then end your turn"), first)
-        for _ in range(4):  # one more than fits: it queues
-            last = mcp.call_tool(self.m, "delegate", {"task": "Fix greet"}).splitlines()[-1]
-        self.assertTrue(last.startswith("next: end your turn"), last)
+        last = mcp.call_tool(self.m, "delegate", {"task": "Fix greet", "wait": False}).splitlines()[-1]
+        self.assertTrue(last.startswith("next: go on with your own work. With none left, end your turn"), last)
         open_ = mcp.call_tool(self.m, "wait", {"timeout_s": 0})
         self.assertIn("still open: w1 starting", open_)
-        self.assertIn("\nnext: end your turn", open_)
+        self.assertIn("\nnext: go on", open_)
         self.cfg["wake"]["enabled"] = False  # nothing would wake it
-        self.assertIn("\nnext: wait", mcp.call_tool(self.m, "wait", {"timeout_s": 0}))
+        self.assertIn("With none left, wait", mcp.call_tool(self.m, "wait", {"timeout_s": 0}))
 
-    def test_free_slots_counts_what_a_new_job_could_take(self):
-        jid, pane = self.run_job()
-        self.assertEqual(self.m.free_slots(), 3)
-        sid = self.a.boot(pane)
-        self.m.tick()
-        self.a.log[sid] += turn(1, final="ok")
-        self.m.tick()
-        self.assertEqual(self.m.free_slots(), 3)  # its report is not collected, so the pane stays
-        self.assertNotIn("next:", mcp.call_tool(self.m, "wait", {}))  # nothing is open any more
-        self.assertEqual(self.m.free_slots(), 4)
+    def test_a_review_comes_back_in_one_call_and_is_not_repeated(self):
+        def finish(_timeout):
+            pane = self.m.jobs["w1"]["pane"]
+            sid = self.a.boot(pane)
+            self.m.tick()
+            self.a.log[sid] += turn(1, final="a.py:3 - breaks on 0 -> guard\nVERDICT: changes needed")
+            self.h.agent_state[pane]["agent_status"] = "idle"
+            self.m.tick()
+
+        with mock.patch.object(self.m.changed, "wait", side_effect=finish):
+            text = mcp.call_tool(self.m, "delegate", {"task": "Review", "role": "reviewer"})
+        self.assertIn("a.py:3 - breaks on 0", text)
+        self.assertIn("No second review", text)
+        self.assertEqual(self.m.jobs["w1"]["status"], "closed")
+        self.assertIn("the only review", self.cfg["roles"]["reviewer"]["instructions"])
+
+    def test_delegate_waits_long_unless_told_otherwise(self):
+        with mock.patch.object(self.m, "wait", return_value={"ready": [], "pending": [{"id": "w1", "status": "working"}]}) as wait:
+            text = mcp.call_tool(self.m, "delegate", {"task": "x"})
+            self.assertEqual((wait.call_args.kwargs["timeout_s"], wait.call_args.kwargs["close"]), (1500, True))
+            self.assertIn("still open: w1 working\nnext: go on", text)
+            mcp.call_tool(self.m, "delegate", {"task": "x", "auto_close": False, "timeout_s": 5})
+            self.assertEqual((wait.call_args.kwargs["timeout_s"], wait.call_args.kwargs["close"]), (5, False))
 
     def test_delegate_wait_and_auto_close_return_the_result_in_one_call(self):
         out = io.StringIO()
@@ -1769,6 +1879,7 @@ class Protocol(Base):
             sid = self.a.boot(job["pane"])
             self.m.tick()
             self.a.log[sid] += turn(1, final="Updated greet and verified it.")
+            self.h.agent_state[job["pane"]]["agent_status"] = "idle"
             self.m.tick()
 
         with mock.patch.object(self.m.changed, "wait", side_effect=finish_waiting_job) as wait:
@@ -1901,7 +2012,7 @@ class Protocol(Base):
         with mock.patch.object(context, "AGY_BRAIN", brain):
             for mid, (sid, cwd) in enumerate(workspaces.items(), start=2):
                 write_agy_transcript(brain, sid, {"type": "USER_INPUT", "additional_metadata": {"cwd": str(cwd)}})
-                s._call(mid, {"name": "delegate", "arguments": {"task": f"Task in {sid}"},
+                s._call(mid, {"name": "delegate", "arguments": {"task": f"Task in {sid}", "wait": False},
                               "_meta": {root: sid, conv: "shared-child"}})
             for mid, sid in enumerate(workspaces, start=4):
                 s._call(mid, {"name": "status", "_meta": {root: sid, conv: "another-child"}})
@@ -1942,7 +2053,7 @@ class Protocol(Base):
             release.wait(5)
             return orig_new(self_, *a, **k)
         with mock.patch.object(Manager, "_new", slow_new):
-            a = threading.Thread(target=s._call, args=(2, {"name": "delegate", "arguments": {"task": "Fix greet"}, "_meta": {root: "sess-A"}}))
+            a = threading.Thread(target=s._call, args=(2, {"name": "delegate", "arguments": {"task": "Fix greet", "wait": False}, "_meta": {root: "sess-A"}}))
             a.start()
             self.assertTrue(held.wait(5))
             b = threading.Thread(target=s._call, args=(3, {"name": "status", "_meta": {root: "sess-B"}}))
@@ -1980,7 +2091,7 @@ class Protocol(Base):
                          ["delegate", "wait", "reply", "answer_prompt", "status", "result", "cancel", "close"])
         jobs = len(self.m.jobs)
         inside.handle({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
-                       "params": {"name": "delegate", "arguments": {"task": "Fix greet"}}})
+                       "params": {"name": "delegate", "arguments": {"task": "Fix greet", "wait": False}}})
         last = json.loads(inside.out.getvalue().splitlines()[-1])
         self.assertTrue(last["result"]["isError"])
         self.assertEqual(last["result"]["content"][0]["text"],
@@ -1994,7 +2105,7 @@ class Protocol(Base):
                   "params": {"protocolVersion": "2025-06-18", "clientInfo": {"name": "claude-code"}}})
         s.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         s.handle({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
-                  "params": {"name": "delegate", "arguments": {"task": "Fix greet"}}})
+                  "params": {"name": "delegate", "arguments": {"task": "Fix greet", "wait": False}}})
         msgs = [json.loads(l) for l in out.getvalue().splitlines()]
         self.assertEqual(msgs[0]["result"]["instructions"], "Not available inside an orchmcp worker.")
         self.assertEqual(msgs[1]["result"]["tools"], [])

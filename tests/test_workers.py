@@ -2,6 +2,7 @@
 
 import io
 import json
+import re
 import shlex
 import sqlite3
 import sys
@@ -507,6 +508,60 @@ class Claude(Agents):
         self.assertEqual(self.m.wait([job["id"]], timeout_s=0)["ready"][0]["final"], "RESULT 2")
         self.m.reply(job["id"], "thanks, and b.py?")  # short: it goes on, and knows what it knew
         self.assertEqual(self.h.calls[-1], ("prompt", job["pane"], "thanks, and b.py?"))
+
+    # -- reports
+
+    def test_details_go_to_a_file_and_nothing_is_cut(self):
+        job, _ = self.start("claude")
+        self.work(job, 1)
+        final = "Fixed a.py:3. Tests pass.\n\n**DETAILS:**\n" + "a long list\n" * 400
+        self.finish(job, final)
+        text = mcp.call_tool(self.m, "wait", {"timeout_s": 0})
+        self.assertIn("Fixed a.py:3. Tests pass.", text)
+        self.assertNotIn("a long list", text)
+        path = Path(re.search(r"whole\): (\S+)", text)[1])
+        self.assertEqual(path.read_text(), "a long list\n" * 400)
+        self.assertEqual(self.m.result(job["id"])["final"], final.strip())
+        later = Path(self.m.jobs[self.m.delegate("next", agent="claude", after=[job["id"]])["id"]]["brief"]).read_text()
+        self.assertIn(f"Tests pass.\nDetails: {path}", later)
+        self.assertNotIn("a long list", later)
+
+    def test_a_report_without_a_short_part_is_passed_on_whole(self):
+        for final in ("one\ntwo", "DETAILS:\nall of it", "see DETAILS: below", "short\nDETAILS:", "the\nDETAILS\nare"):
+            self.assertEqual(workers.split_report(final)[1], "", final)
+
+    def test_details_keep_their_indentation(self):
+        self.assertEqual(workers.split_report("ok\n\nDETAILS:\n    a\n  b\n"), ("ok", "    a\n  b"))
+
+    def test_a_cap_on_dependencies_keeps_the_way_to_the_details(self):
+        self.cfg["context"]["dependency_chars"] = 20
+        job, _ = self.start("claude")
+        self.work(job, 1)
+        self.finish(job, "x" * 40 + "\nDETAILS:\nall of it")
+        brief = Path(self.m.jobs[self.m.delegate("next", agent="claude", after=[job["id"]])["id"]]["brief"]).read_text()
+        self.assertRegex(brief, r"x{20}\n\[… cut at 20 chars\]\nDetails: \S+details\S+md")
+
+    def test_effort_by_model(self):
+        self.cfg["agents"]["codex"]["effort"] = {"astra": "high", "sol": "max"}
+        who = lambda *a: self.m._who("codex", *a)["effort"]
+        self.assertEqual([who(None, "astra", None), who(None, "sol", None), who(None, "other", None), who(None, None, None)],
+                         ["high", "max", "", ""])
+        self.assertEqual(who(None, "sol", "low"), "low")  # the call's own
+        self.cfg["roles"]["reviewer"].update(agent="codex", model="astra", effort="xhigh")
+        self.assertEqual(who("reviewer", None, None), "xhigh")
+        self.assertEqual(who("reviewer", "sol", None), "max")  # xhigh was for astra
+
+    def test_status_is_short(self):
+        for name in ("one", "two"):
+            job, _ = self.start("claude", name=name)
+            self.work(job, 1, name="Write", input={"file_path": f"{self.cwd}/{name}.py"})
+            self.finish(job, "RESULT")
+        self.m.wait(["w1"], timeout_s=0)
+        self.m.close(["w1"])
+        text = mcp.call_tool(self.m, "status", {})
+        self.assertTrue(text.startswith("w2 done"))
+        self.assertTrue(text.endswith("\nclosed: w1"))
+        self.assertNotIn("two.py", text)
 
     def test_a_fresh_session_without_the_old_brief_gets_the_task(self):
         self.cfg["agents"]["claude"]["max_steps"] = 1
@@ -2005,7 +2060,7 @@ class Common(Agents):
             s.handle({"id": 1, "method": "tools/list"})
             self.assertEqual(len(json.loads(out.getvalue())["result"]["tools"]), n)
         s = mcp.Server(self.m, io.StringIO(), out := io.StringIO(), inside_worker=True)
-        s.handle({"id": 2, "method": "tools/call", "params": {"name": "delegate", "arguments": {"task": "x"}}})
+        s.handle({"id": 2, "method": "tools/call", "params": {"name": "delegate", "arguments": {"task": "x", "wait": False}}})
         self.assertTrue(json.loads(out.getvalue())["result"]["isError"])
         self.assertEqual(self.m.jobs, {})
 

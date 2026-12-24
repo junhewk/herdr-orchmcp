@@ -32,7 +32,7 @@ AGY_SKILL_MARKER = "<!-- orchmcp-managed -->"
 AGY_SKILL = f"""\
 ---
 name: orchmcp
-description: Activate whenever delegating or orchestrating work via orchmcp MCP tools with coding agents (codex, claude, agy, pi, opencode, dsh, hermes) or remote herdr machines.
+description: Activate whenever handing a job or a review to another agent via orchmcp MCP tools with coding agents (codex, claude, agy, pi, opencode, dsh, hermes) or remote herdr machines.
 ---
 {AGY_SKILL_MARKER}
 
@@ -46,8 +46,9 @@ result(handle, part?)
 cancel(handle)
 close(handles?)
 ```
-- Split work into small independent tasks and start them all at once; `after` only for real dependencies.
-- Follow the `next:` line of each receipt. Only if one job is all there is, set `wait=True, auto_close=True`.
+- Do the work yourself. Delegate when the user asks, for a review by another model once a feature is finished, or a small, clear job for a local model.
+- `delegate` waits, returns the report and closes the pane. Fix what a review finds yourself; no second review unless the fix is large.
+- Only for independent jobs side by side: `wait=False` for each, then follow the `next:` line.
 - Set `close=True` on `wait` to collect and close.
 - Use `reuse=True` for sequential tasks.
 - Default to `share_conversation=False`.

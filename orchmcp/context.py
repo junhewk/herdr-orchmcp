@@ -228,7 +228,9 @@ def make_worktree(cwd: str, job_id: str, tag: str) -> tuple[str, str]:
     root = git_root(cwd)
     if not root:
         raise RuntimeError(f"isolate needs a git repository; {cwd} is not in one")
-    path = Path(root) / ".orchmcp" / "worktrees" / f"{tag}-{job_id}"
+    # In the repository's main folder even if `cwd` is a worktree itself: removing that one must not take this one along.
+    home = git(root, "worktree", "list", "--porcelain").splitlines()[0][len("worktree "):]
+    path = Path(home) / ".orchmcp" / "worktrees" / f"{tag}-{job_id}"
     branch = f"orchmcp/{tag}/{job_id}"
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)

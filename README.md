@@ -63,12 +63,14 @@ short tool reference when needed and can skip reading the individual MCP JSON sc
    - *"Have Codex plan this, then give the steps to pi."*
    - *"Get a review of my changes from Claude."*
    - *"Have Codex on workbox run the benchmarks."*
-3. Watch the workers in the `orchmcp` tab. `orchmcp watch`, or the herdr action "orchmcp: job list", shows all jobs.
+   Your main agent does the work itself and calls the others for what it can't give: another model's eye, or a local model's
+   free tokens. One call hands the job over, waits and returns the report. More agents don't make a task faster unless its
+   parts are really independent.
+3. Watch the workers next to your main agent, in the same tab. Each pane is named after the folder and the job, such as `my-app w3 · fix-login`. When the tab is full, more open in a `my-app workers` tab. `orchmcp watch`, or the herdr action "orchmcp: job list", shows all jobs.
 
 If your main agent ends its turn while workers run, orchmcp types
 `[orchmcp] w1 done. Call the orchmcp wait tool to collect.` into its pane once results are ready and
-it is idle. That is the fast way to work: start every independent task at once and let the main agent end its turn.
-Each receipt has a `next:` line that tells it so, with the number of free panes. An open `wait` holds back only the
+it is idle. That is for jobs started with `wait=false`, to run side by side. An open `wait` holds back only the
 wake-ups for the jobs it waits for.
 
 agy also works as the main agent with `agy --server`. When the shared server has no pane ID, orchmcp
@@ -175,16 +177,14 @@ What your main agent sees:
 
 | Tool | Does |
 |---|---|
-| `delegate(task, agent?, machine?, role?, model?, effort?, context?, files?, after?, cwd?, isolate?, diff?, share_conversation?, name?, wait?, auto_close?, reuse?)` | Starts a worker on a brief and returns a handle (`w1`) by default. Start independent tasks together; the receipt's `next:` line says how many panes are free. |
+| `delegate(task, agent?, machine?, role?, model?, effort?, context?, files?, after?, cwd?, isolate?, diff?, share_conversation?, name?, wait?, auto_close?, reuse?)` | Gives a worker a brief, waits, returns its report and closes the pane. `wait=false` returns a handle (`w1`) at once, for independent jobs side by side. |
 | `wait(handles?, all?, timeout_s?, close?)` | Blocks until jobs finish, ask a question, or stop at a prompt (default timeout 600s, at most 1500s; 0 only looks). Returns the final message, changed files, model, time and token count when recorded. |
 | `reply(handle, text, answers?)` | Answers a worker's question, or starts a follow-up turn in the same session. |
 | `answer_prompt(handle, choice)` | Passes on the option you chose in a prompt of the worker's agent, such as trusting a folder. |
 | `status()`, `result(handle, part)`, `cancel(handle)`, `close(handles?)` | List jobs, get the full final message, turn steps or screen, interrupt a turn, close panes. |
 
-For one job, `delegate(wait=true, auto_close=true, reuse="auto")` waits in the same call and closes
-the pane when it collects the finished report. `reuse="auto"` continues a matching worker whose
-report was collected and whose pane is still open. Use `wait(close=true)` to collect and close
-finished panes after separate calls.
+A `delegate` waits up to 25 minutes; what takes longer is collected with `wait`. Set `auto_close=false` to keep the pane open for a
+follow-up with `reply`, or for `reuse="auto"`, which gives the next job to a matching worker.
 
 And for you, in a terminal:
 
@@ -203,7 +203,7 @@ Settings are in `~/.config/orchmcp/config.toml`. Every key is optional;
 | Section | Sets |
 |---|---|
 | `[worker]` | the default agent, targeted briefs, the reuse limit, how many panes may be open at once, the start timeout |
-| `[agents.<name>]` | an agent's command, arguments, model and effort, or an agent of your own |
+| `[agents.<name>]` | an agent's command, arguments, model and effort (one, or a table `[agents.<name>.effort]` with one for each model), or an agent of your own |
 | `[roles.<name>]` | who plays a role, where, on which model, and its instructions |
 | `[machines.<name>]` | machines that aren't saved in herdr |
 | `[context]`, `[result]` | how much of the conversation, a diff or a report is passed on |
@@ -227,6 +227,9 @@ With `[worker]` `lean = true` (the default), it asks for targeted reads and chec
 waiting for it. A turn that ends in an error, such as a usage limit, counts as failed too. `reply` can continue
 either. Messages are passed on whole, unless you set a cap (`[result]` `chars`, or `result_chars` for a role).
 `result` has the full message, the turn's steps or the screen.
+
+A worker puts what your main agent has to know or decide first, whole. If it wants to pass on more, such as evidence or
+long lists, it goes below a `DETAILS:` line. orchmcp saves that part to a file and gives your main agent the path.
 
 **In between.** Each agent already keeps a record of its session: a transcript, a log or a database. orchmcp follows
 that, not the screen, to know when a turn ends, what the final message is and which files changed. Follow-ups are typed

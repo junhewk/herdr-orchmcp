@@ -25,7 +25,10 @@ class Herdr:
         return subprocess.run([*self.base, *args], capture_output=True, text=True, timeout=timeout)
 
     def _json(self, args: list[str], timeout: float = 30) -> dict:
-        p = self._run(args, timeout)
+        try:
+            p = self._run(args, timeout)
+        except subprocess.TimeoutExpired:
+            raise HerdrError("timeout", f"herdr {' '.join(args[:2])} gave no answer in {timeout:.0f} s") from None
         if p.returncode != 0:
             raise _error(p)
         out = p.stdout.strip()
@@ -75,6 +78,11 @@ class Herdr:
 
     # -- layout -------------------------------------------------------------
 
+    def layout(self, pane_id: str) -> dict[str, tuple[int, int]]:
+        """Width and height of every pane in that pane's tab."""
+        res = self._json(["pane", "layout", "--pane", pane_id])
+        return {p["pane_id"]: (p["rect"]["width"], p["rect"]["height"]) for p in res.get("layout", {}).get("panes", [])}
+
     def tab_create(self, workspace: str | None, cwd: str, label: str, env: dict | None = None) -> tuple[str, str]:
         args = ["tab", "create", "--cwd", cwd, "--label", label, "--no-focus", *_env_args(env)]
         if workspace:
@@ -118,6 +126,9 @@ class Herdr:
 
     def rename(self, pane_id: str, name: str) -> None:
         self._json(["agent", "rename", pane_id, name])
+
+    def label(self, pane_id: str, text: str) -> None:
+        self._json(["pane", "rename", pane_id, text])
 
     def focus(self, pane_id: str) -> None:
         self._json(["agent", "focus", pane_id])

@@ -39,6 +39,10 @@ ALIASES = {"dsh-tui": "dsh", "claude-code": "claude", "claude code": "claude", "
 
 ASK = "If blocked on a choice, ask with options. Your final starts with `QUESTION:`."
 GIVE_UP = "If unable to do the task, start your final with `FAILED:` and say why."
+REPORT = ("Your final message is passed back verbatim. Say what the requester has to know or decide: outcome, changed files, check "
+          "results, anything open, and all your role asks for. No preambles or code dumps. If more is worth keeping (reasoning, "
+          "evidence, long lists), put it last, below a line `DETAILS:`; that part goes to a file they can look into.")
+_DETAILS = re.compile(r"^[ \t#*_]*DETAILS[*_]*:[ \t*_]*$", re.M)
 _QUESTION = re.compile(r"^\W*QUESTION\W{0,3}:[\s*_]*", re.I)
 _FAILED = re.compile(r"^\W*FAILED\W{0,3}:")
 _HANDOVER = re.compile(r"^\W*HANDOVER\W{0,3}:")
@@ -50,6 +54,13 @@ HAND_OVER = ("[orchmcp] This session has reached its step limit. Finish the edit
 
 def gave_up(final: str) -> bool:
     return bool(_FAILED.match(final or ""))
+
+
+def split_report(final: str) -> tuple[str, str]:
+    """What the worker wrote for the requester to read now, and the details it put below. Nothing is cut."""
+    m = _DETAILS.search(final or "")
+    short = final[:m.start()].strip() if m else ""
+    return (short, final[m.end():].strip("\r\n").rstrip()) if short else (final, "")
 
 
 def hands_over(final: str) -> bool:

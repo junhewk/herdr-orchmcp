@@ -36,6 +36,7 @@ FAR = {"machine": None, "via": None, "offered": False, "sent": False, "away": No
 # A job may go through several short sessions: which one this is (`sid`: its id, if not the job's uid), how often it was
 # told to hand over, how many sessions this task has used, and what the earlier ones did.
 ONE_SESSION = {"sid": None, "part": 1, "nudged": 0, "parts": 1, "earlier": None, "steps": 0}
+MIN_PANE = (70, 16)  # columns and rows a pane keeps when it is split; prompts have to stay readable
 BLOCKED_AFTER_S = 3  # a prompt that stays up this long is waiting for the user
 CANCEL_SETTLE_S = 8  # an interrupted agent that recorded no end of its turn, and sits idle this long, has stopped
 INLINE_BRIEF_MAX = 100_000  # bytes; one argv string may not exceed 128 KiB on Linux
@@ -184,7 +185,9 @@ class Manager:
         self.state_dir = Path(state_dir or STATE_DIR)
         self.state_path = self.state_dir / "sessions" / f"{self.parent.key}.json"
         self.brief_dir = self.state_dir / "briefs" / self.parent.key
-        self.tag = hashlib.sha1(self.parent.name.encode()).hexdigest()[:8] if self.parent.name else self.parent.key[:8]
+        self.tag = hashlib.sha1(self.parent.key.encode()).hexdigest()[:8]  # the start of a key may be the same in two of them
+        # What its workers are called in herdr: the folder it works in.
+        self.label = re.sub(r"[^a-z0-9]+", "-", Path(self.parent.cwd).name.lower()).strip("-")[:24] or "orchmcp"
         self.jobs: dict[str, dict] = {}
         self.seq = 0
         self.lock = threading.RLock()
@@ -328,7 +331,7 @@ class Manager:
                     busy = [j for j in sel if j["status"] in RUNNING and j not in ready]
                     if ready and (not all_ or not busy):
                         break
-                    if not busy:
+                    if not busy or self._stuck():
                         break
                     left = deadline - self.clock()
                     if left <= 0:
@@ -347,12 +350,15 @@ class Manager:
             finally:
                 self.waiters -= 1
                 self._awaited = [w for w in self._awaited if w is not awaited]  # by identity: two waits may be alike
-        if to_close:
+        if closing := to_close:
             try:
-                self.close(to_close)
+                if to_close := [i for i in to_close if self._settled(i)]:
+                    self.close(to_close)
+            except (HerdrError, OSError) as e:
+                _log(f"close {to_close}: {e}")  # the report matters, not the pane
             finally:
                 with self.lock:
-                    self._auto_closing.difference_update(to_close)
+                    self._auto_closing.difference_update(closing)
         return {"ready": ready_views, "pending": pending_views}
 
     def reply(self, jid: str, text: str, answers: list[str] | None = None) -> dict:
@@ -898,6 +904,10 @@ class Manager:
         job["brief"] = str(brief)
         command, env = worker.prepare(job)
         tab, pane = self._place(job["cwd"], {"ORCHMCP_JOB": job["id"], **env})
+        try:
+            self.h.label(pane, self._title(job, self.label))
+        except HerdrError:
+            pass  # only a label
         job.update(tab=tab, pane=pane, status="starting", started=self.clock(), brief=str(brief))
         self._save()  # first: if we are stopped here, it must not be started again
         worker.start(job, command, brief, inline)
@@ -959,7 +969,13 @@ class Manager:
         own = not agent or name == _agent(r.get("agent"))  # a role's model is for its agent
         out = {"agent": name, "role": role, "read_only": bool(r.get("read_only"))}
         for what, given in (("model", model), ("effort", effort)):
-            v = given or (r.get(what) if own else "") or worker.spec.get(what) or ""
+            mine, set_ = r.get(what) if own else "", worker.spec.get(what)
+            if what == "effort":
+                if isinstance(set_, dict):  # one for each model
+                    set_ = set_.get(out["model"])
+                if model and model != r.get("model") and set_:
+                    mine = ""  # the role's is for the role's model
+            v = given or mine or set_ or ""
             if v and str(v).startswith("-"):
                 raise JobError(f"{what} must not start with '-': {v!r} would be read as an option")
             if v and not worker.supports(what):
@@ -1021,9 +1037,11 @@ class Manager:
                 return True
             if rec:
                 job.update(status="working", **rec)
-                for name in (f"orchmcp-{job['id']}", f"orchmcp-{self.tag}-{job['id']}"):
+                for label in (self.label, f"{self.label}-{self.tag}"):
                     try:
-                        self.h.rename(job["pane"], name)
+                        self.h.rename(job["pane"], f"{label}-{job['id']}")
+                        if label != self.label:  # another requester in the same folder has the plain name
+                            self.h.label(job["pane"], self._title(job, label))
                         break
                     except HerdrError:
                         continue
@@ -1214,12 +1232,26 @@ class Manager:
         """Whether results reach the requester by themselves once it ends its turn."""
         return bool(self.cfg["wake"]["enabled"] and self.parent.pane)
 
-    def free_slots(self) -> int:
-        """Workers that could start here at once; collected, finished ones make room, queued ones come first."""
-        with self.lock:
-            taken = sum(1 for j in self.jobs.values() if not j["machine"] and (
-                j["status"] == "queued" or j["status"] in LIVE and j["pane"] and not (j["status"] in FINISHED and j["delivered"])))
-            return max(0, int(self.cfg["worker"]["max_live"]) - taken)
+    def _stuck(self) -> bool:
+        """Nothing runs and what is queued can't start, before the requester collects a report or answers a worker."""
+        jobs = self.jobs.values()
+        queued = [j for j in jobs if j["status"] == "queued"]
+        if not queued or any(j["status"] in ("starting", "working") for j in jobs):
+            return False
+        full = sum(1 for j in jobs if j["status"] in LIVE and j["pane"] and not j["machine"]
+                   and not (j["status"] in FINISHED and j["delivered"])) >= int(self.cfg["worker"]["max_live"])
+        waits = [any(self.jobs[d]["status"] in ("queued", "blocked", "question") for d in j["after"]) for j in queued]
+        return all(w or full and not j["machine"] for j, w in zip(queued, waits))
+
+    def _settled(self, jid: str) -> bool:
+        """Whether a finished worker's pane can go: not if the user has already sent it on. herdr's state may lag a little."""
+        job = self.jobs[jid]
+        for i in range(5):
+            if job["machine"] or (self.h.agents().get(job["pane"]) or {}).get("agent_status") != "working":
+                return True
+            if i < 4:
+                time.sleep(0.5)
+        return False
 
     def _evict(self) -> bool:
         """Close the oldest collected, finished worker to free a pane slot."""
@@ -1242,14 +1274,43 @@ class Manager:
             self._worker(job).closed(job, last=not any(
                 j is not job and j["cwd"] == job["cwd"] and j["status"] in LIVE and not j["machine"] for j in self.jobs.values()))
 
+    @staticmethod
+    def _title(job: dict, label: str) -> str:
+        return f"{label} {job['id']}" + (f" · {job['name']}" if job["name"] else "")
+
+    def _beside(self, cwd: str, env: dict, per_tab: int) -> tuple[str, str] | None:
+        """A pane in the requester's own tab, where it can see its workers; None if there is no room."""
+        try:
+            tab = (self.h.pane(self.parent.pane) or {}).get("tab_id")
+            sizes = self.h.layout(self.parent.pane) if tab else {}
+            mine = [j["pane"] for j in self.jobs.values() if j["status"] in LIVE and j["pane"] in sizes and not j["machine"]]
+            if self.parent.pane not in sizes or len(mine) >= per_tab:
+                return None
+            # The requester gives up space once; after that its workers share theirs.
+            split = max(mine or [self.parent.pane], key=lambda p: sizes[p][0] * sizes[p][1])
+            width, height = sizes[split]
+            if width >= 2 * MIN_PANE[0]:
+                return tab, self.h.split(split, "right", cwd, env)
+            if height >= 2 * MIN_PANE[1]:
+                return tab, self.h.split(split, "down", cwd, env)
+        except (HerdrError, OSError, KeyError):
+            pass
+        return None
+
     def _place(self, cwd: str, env: dict) -> tuple[str, str]:
-        """Up to per_tab workers per `orchmcp` tab in a 2x2 grid, then another tab."""
+        """In the requester's tab, if there is room. Else up to per_tab workers in a tab of their own, then another."""
         if self.parent.agent == "agy" and not self.parent.workspace:
             self.resolve_agy_pane()
         per_tab = max(1, int(self.cfg["worker"]["per_tab"]))
+        if self.cfg["worker"].get("place", "here") == "here" and self.parent.pane and (got := self._beside(cwd, env, per_tab)):
+            return got
+        try:
+            home = (self.h.pane(self.parent.pane) or {}).get("tab_id") if self.parent.pane else None
+        except HerdrError:
+            home = None
         by_tab: dict[str, list[dict]] = {}
         for j in sorted(self.jobs.values(), key=lambda j: int(j["id"][1:])):
-            if j["status"] in LIVE and j["pane"] and j["tab"] and not j["machine"]:
+            if j["status"] in LIVE and j["pane"] and j["tab"] and j["tab"] != home and not j["machine"]:
                 by_tab.setdefault(j["tab"], []).append(j)
         for tab, js in by_tab.items():
             k = len(js)
@@ -1265,7 +1326,7 @@ class Manager:
                 return tab, self.h.split(target["pane"], direction, cwd, env)
             except HerdrError:
                 continue
-        label = "orchmcp" + (f" {len(by_tab) + 1}" if by_tab else "")
+        label = f"{self.label} workers" + (f" {len(by_tab) + 1}" if by_tab else "")
         return self.h.tab_create(self.parent.workspace, cwd, label, env)
 
     def _excerpt(self, job: dict) -> str:
@@ -1298,7 +1359,7 @@ class Manager:
             out += ["", "## Files", *(f"- {f}" for f in files)]
         if diff:
             out += ["", *self._brief_diff(target, diff)]
-        out += ["", "Your final message is passed back verbatim. Include relevant files and checks."]
+        out += ["", workers.REPORT]
         return "\n".join(out)
 
     def _given(self, job: dict) -> dict:
@@ -1309,9 +1370,13 @@ class Manager:
             dep = self.jobs[d]
             res = dep["result"] or {}
             final = res.get("final") or "(no final message)"
+            path = None
+            if dep["machine"] == where and not where:  # the details are a file away
+                final, path = self._report(dep, final)
             cap = int(c["dependency_chars"])
             if 0 < cap < len(final):
                 final = final[:cap] + f"\n[… cut at {cap} chars]"
+            final += f"\nDetails: {path}" if path else ""
             after += [f"### {d}: {dep['task'].splitlines()[0][:120]}",
                       *([f"It ran on {dep['machine'] or hostname()}, another machine than yours, so its files may not be here."]
                         if dep["machine"] != where else []),
@@ -1345,9 +1410,7 @@ class Manager:
                 "- " + worker.ask, "- " + workers.GIVE_UP]
         if self.cfg["worker"].get("lean", True):
             out.append("- Read only listed/needed files (targeted ranges/grep). Run only targeted checks.")
-            if not role:
-                out.append("- Your final message is passed back verbatim (changes, files, check result, anything open)."
-                           " Skip preambles and code dumps.")
+            out.append("- " + workers.REPORT)
         out += worker.report_note(job)
         if given["diff"]:
             out += ["", *given["diff"]]
@@ -1357,6 +1420,19 @@ class Manager:
         path = self.brief_dir / f"{job['id']}.md"
         path.write_text("\n".join(out) + "\n")
         return path
+
+    def _report(self, job: dict, final: str) -> tuple[str, str | None]:
+        """What to read of a report now, and the file with its details, if it has any."""
+        short, details = workers.split_report(final)
+        if not details:
+            return final, None
+        path = self.brief_dir / f"{job['id']}-details-{job.get('part', 1)}.{(job['result'] or {}).get('turn', 1)}.md"
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(details + "\n")
+        except OSError:
+            return final, None  # better long than lost
+        return short, str(path)
 
     def view(self, job: dict, full: bool = False) -> dict:
         task = job["task"].splitlines()[0]
@@ -1387,7 +1463,9 @@ class Manager:
                 v["tokens"] = res["tokens"].copy()
             if full:
                 cap = int(self.cfg["roles"].get(job.get("role"), {}).get("result_chars") or self.cfg["result"]["chars"])
-                final = res["final"] or "(the worker ended without a final message)"
+                final, path = self._report(job, res["final"] or "(the worker ended without a final message)")
+                if path:
+                    v["details"] = path
                 v["final"] = final[:cap] + f"\n[… cut at {cap} chars; result(handle) has the rest]" if 0 < cap < len(final) else final
         if job["status"] == "question" and job["question"]:
             v["questions"] = job["question"]["questions"]

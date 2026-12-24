@@ -19,7 +19,9 @@ DEFAULTS: dict = {
         "max_sessions": 8,
         # Worker panes open at once. More delegates queue; finished, collected workers are closed to make room.
         "max_live": 4,
-        # Panes per herdr tab before a new `orchmcp` tab is opened.
+        # Where worker panes open: "here", in the requester's own tab as long as there is room, or "tab", in one of their own.
+        "place": "here",
+        # Panes per herdr tab before another one is opened.
         "per_tab": 4,
         # Give up if the worker's session hasn't appeared after this long.
         "start_timeout_s": 90,
@@ -51,8 +53,10 @@ DEFAULTS: dict = {
             "Include essential constraints and mark dependencies and parallel steps. Skip prose essays.")},
         "reviewer": {"read_only": True, "share_conversation": False, "instructions": (
             "You are the reviewer. Stay read-only. If no diff is given, run `git status` and `git diff`. "
-            "Report real bugs only as `file:line - issue -> fix`. Add a one-line check summary. "
-            "End with `VERDICT: approve` or `VERDICT: changes needed`.")},
+            "This is the only review of this change, so report everything that matters now, worst first, as "
+            "`file:line - what breaks, with the input or step that shows it -> fix`. Leave out style, naming, wishes and what the "
+            "change didn't touch. Finding nothing is a good result. Add a one-line check summary. "
+            "End with `VERDICT: approve` or, only if something breaks, `VERDICT: changes needed`.")},
     },
     # Other machines, by name: ssh (default: the name), session (herdr's), command (how to start orchmcp there),
     # enabled. Those saved in herdr (`herdr machine add`) are known without an entry here.

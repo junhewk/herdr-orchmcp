@@ -21,11 +21,11 @@ PROGRESS_S = 30  # how often a waiting call says it is alive, if the client aske
 
 PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 
-INSTRUCTIONS = ("Delegate self-contained tasks to herdr workers. One result per task: name the files, what may change and the check "
-                "that proves it. Split work into small independent tasks and start them "
-                "all in one message (isolate if they edit the same repo); after is only for real dependencies. "
-                "Follow each receipt's next line. While a worker or reviewer runs, start other work or check finished work. "
-                "Rerun a worker's checks only for a gap or contradiction. reply for follow-ups, close when done.")
+INSTRUCTIONS = ("Do the work yourself. Call another agent when the user asks, or for a review by another model (role reviewer) once "
+                "a feature is done, or a small, clear job for a local model, with its files and the check that proves it. "
+                "delegate returns the report in the same call. Fix what a review finds yourself; no second review unless the "
+                "fix is large. If a job comes back wrong, take it over. "
+                "Only for independent jobs side by side: wait=false, isolate if they edit the same repo.")
 
 TOOLS = [
     {
@@ -48,9 +48,9 @@ TOOLS = [
                 "model": {"type": "string", "description": "dsh profile or model."},
                 "effort": {"type": "string"},
                 "machine": {"type": "string"},
-                "wait": {"type": "boolean"},
+                "wait": {"type": "boolean", "description": "Default true. false: go on meanwhile."},
                 "auto_close": {"type": "boolean"},
-                "full_tools": {"type": "boolean", "description": "Claude: with MCP servers, plugins, skills and web. Only if the task needs them."},
+                "full_tools": {"type": "boolean", "description": "Claude: add MCP, plugins, skills, web, if needed."},
                 "reuse": {"type": "string", "description": "'auto' or handle to reuse idle pane"},
             },
             "required": ["task"],
@@ -193,6 +193,8 @@ def fmt_job(v: dict) -> str:
                   "then pass on their choice with answer_prompt:", v["screen"]]
     if "final" in v:
         lines += ["--- final message ---", v["final"]]
+    if v.get("details"):
+        lines.append(f"details (search it, don't read it whole): {v['details']}")
     if "recorded_answer" in v:
         lines.append("recorded answer: " + json.dumps(v["recorded_answer"], ensure_ascii=False))
     return "\n".join(lines)
@@ -202,10 +204,16 @@ def _fmt_wait(r: dict) -> str:
     if not r["ready"] and not r["pending"]:
         return "No open jobs."
     out = [fmt_job(v) for v in r["ready"]]
+    if any(v["status"] == "done" and v.get("role") == "reviewer" for v in r["ready"]):
+        out.append(REVIEWED)
     if r["pending"]:
         pending = [f"{v['id']} {v['status']}" + (f" ({v['error']})" if v.get("error") else "") for v in r["pending"]]
         out.append("still open: " + ", ".join(pending))
     return "\n\n".join(out)
+
+
+REVIEWED = ("next: check each finding and fix what really breaks yourself. Tell the user what you leave. "
+            "No second review, unless the fix is large.")
 
 
 def _timeout(a: dict) -> float:
@@ -214,22 +222,23 @@ def _timeout(a: dict) -> float:
 
 
 def _next(m: Manager) -> str:
-    """What the requester should do now. Said here, where it decides, as it tends to start one worker and sit in `wait`."""
-    free = m.free_slots()
-    more = f"start other independent work now ({free} free here), then " if free else ""
-    return f"next: {more}" + ("end your turn; you are woken with results. Don't wait or poll." if m.wakes() else "wait without handles: it returns with the first result.")
+    """What the requester should do now. Said here, where it decides."""
+    return "next: go on with your own work. " + ("With none left, end your turn; you are woken with results. Don't poll."
+                                                if m.wakes() else "With none left, wait without handles: it returns with the first result.")
 
 
 def call_tool(m: Manager, name: str, a: dict, cancelled: threading.Event | None = None) -> str:
     if name == "delegate":
-        t = _timeout(a) if a.get("wait") else None
-        auto_close = bool(a.get("auto_close"))
+        wait = a.get("wait") is None or bool(a["wait"])
+        t = _timeout({"timeout_s": MAX_WAIT_S, **a}) if wait else None
+        auto_close = wait if a.get("auto_close") is None else bool(a["auto_close"])
         v = m.delegate(a.get("task", ""), a.get("context", ""), a.get("files"), a.get("after"), a.get("cwd"),
                        bool(a.get("isolate")), a.get("diff"), a.get("share_conversation"), a.get("name"),
                        a.get("agent"), a.get("role"), a.get("model"), a.get("effort"), a.get("machine"),
                        auto_close=auto_close, reuse=a.get("reuse"), full_tools=bool(a.get("full_tools")))
         if t is not None:
-            return _fmt_wait(m.wait([v["id"]], all_=True, timeout_s=t, close=auto_close, cancelled=cancelled))
+            r = m.wait([v["id"]], all_=True, timeout_s=t, close=auto_close, cancelled=cancelled)
+            return _fmt_wait(r) + (f"\n{_next(m)}" if r["pending"] else "")
         return f"{fmt_job(v)}\n{_next(m)}"
     if name == "wait":
         r = m.wait(a.get("handles"), bool(a.get("all")), _timeout(a), close=bool(a.get("close")), cancelled=cancelled)
@@ -241,7 +250,11 @@ def call_tool(m: Manager, name: str, a: dict, cancelled: threading.Event | None 
         return fmt_job(v) + f"\nchosen in its prompt: {v['prompt_answer']}. Call wait."
     if name == "status":
         jobs = m.status()
-        return "\n".join(fmt_job(v) for v in jobs) if jobs else "No jobs."
+        if not jobs:
+            return "No jobs."
+        closed = [v["id"] for v in jobs if v["status"] == "closed"]
+        out = [fmt_job({k: x for k, x in v.items() if k != "files"}) for v in jobs if v["status"] != "closed"]
+        return "\n".join(out + ([f"closed: {', '.join(closed)}"] if closed else []))
     if name == "result":
         r = m.result(a["handle"], a.get("part") or "final")
         if "screen" in r:
@@ -348,7 +361,7 @@ class Server:
         """Report progress while a call waits, so the client does not take the silence for a dead server."""
         meta, args = params.get("_meta"), params.get("arguments") or {}
         token = meta.get("progressToken") if isinstance(meta, dict) else None
-        waits = params.get("name") == "wait" or params.get("name") == "delegate" and args.get("wait")
+        waits = params.get("name") == "wait" or params.get("name") == "delegate" and args.get("wait") is not False
         if not waits or not isinstance(token, (str, int)):
             yield
             return
