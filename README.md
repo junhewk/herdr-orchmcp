@@ -9,23 +9,29 @@
   <a href="#install">install</a> · <a href="#quick-start">quick start</a> · <a href="#agents">agents</a> · <a href="#roles">roles</a> · <a href="#other-machines">other machines</a> · <a href="#tools">tools</a> · <a href="#configuration">configuration</a> · <a href="#limitations">limitations</a>
 </p>
 
-**Let agy, Claude Code or Codex hand work to other coding agents, in [herdr](https://herdr.dev) panes you can watch.**
+**Let agy, Claude Code or Codex call another coding agent for a review or a small job, in [herdr](https://herdr.dev) panes you can watch.**
 agy, Claude Code, Codex, pi, OpenCode, Hermes, dsh-tui and others work as its workers, planners and
 reviewers, on this machine or on your other ones.
+
+Your main agent does the work. It calls another agent for what it can't give itself:
+
+- **a review by a different model**, once a feature is done
+- **a small, clear job for a local model**, which costs none of your plan's tokens
+
+One call hands the job over, waits, and returns the report.
 
 ```
 agy / Claude Code / Codex ──MCP──▶ orchmcp ──herdr──▶ worker panes (agy, claude, codex, opencode, pi, ...)
         ▲                             │  └─ session records ◀── turns, final answers, changed files
-        └───── herdr agent prompt ────┘
-            ("w1 done, call wait")
+        └────── the report ───────────┘
 ```
 
-- **Just ask.** *"Have Codex plan this, let OpenCode do the steps, then get a review from Claude."* Your main agent does the rest through MCP tools.
+- **Just ask.** *"Get a review of this from Claude."* Your main agent does the rest through MCP tools.
 - **Nothing hidden.** Every worker is a real session in a visible pane that you can watch or take over.
 - **Any agent, any role.** No agent is special: say who plans, who works and who reviews, or let your main agent choose from those you have.
 - **Other machines too.** Use the agents of every machine linked to herdr, over SSH.
-- **Few tokens.** Compact MCP schemas, briefs and reports keep the handoff small.
-- **In parallel or in order.** Jobs run side by side, or one gets the reports of those before it.
+- **Few tokens.** Compact MCP schemas and briefs. Reports are never cut: the long part goes to a file your main agent can search.
+- **Side by side if you want.** Independent jobs can run at the same time, or one can get the reports of those before it.
 - **It comes back to you.** Workers can ask questions, and a main agent that has stopped is woken when results are ready.
 
 A prompt that is yours (trust a folder, allow a command) waits for you; orchmcp only passes on what you choose. Workers can't start workers.
@@ -59,18 +65,18 @@ short tool reference when needed and can skip reading the individual MCP JSON sc
 
 1. Open agy, Claude Code or Codex in a herdr pane.
 2. Ask it, in your own words:
-   - *"Let a worker write the tests while you go on."*
-   - *"Have Codex plan this, then give the steps to pi."*
    - *"Get a review of my changes from Claude."*
+   - *"Let my local model write tests for this module."*
    - *"Have Codex on workbox run the benchmarks."*
-   Your main agent does the work itself and calls the others for what it can't give: another model's eye, or a local model's
-   free tokens. One call hands the job over, waits and returns the report. More agents don't make a task faster unless its
-   parts are really independent.
+   - *"Let pi do this in the background while you go on."*
 3. Watch the workers next to your main agent, in the same tab. Each pane is named after the folder and the job, such as `my-app w3 · fix-login`. When the tab is full, more open in a `my-app workers` tab. `orchmcp watch`, or the herdr action "orchmcp: job list", shows all jobs.
 
-If your main agent ends its turn while workers run, orchmcp types
+**More agents rarely make a task faster.** They help if its parts are really independent. Otherwise the time goes into waiting,
+reviews and fixes of reviews. So a review is asked for once and reports only what breaks, and your main agent fixes it itself.
+
+For jobs side by side, your main agent uses `wait=false`. If it ends its turn while they run, orchmcp types
 `[orchmcp] w1 done. Call the orchmcp wait tool to collect.` into its pane once results are ready and
-it is idle. That is for jobs started with `wait=false`, to run side by side. An open `wait` holds back only the
+it is idle. An open `wait` holds back only the
 wake-ups for the jobs it waits for.
 
 agy also works as the main agent with `agy --server`. When the shared server has no pane ID, orchmcp
@@ -125,7 +131,7 @@ and types its answers into dsh-tui's question dialog.
 |---|---|---|
 | `worker` (default) | the task, and permission to change files | a report: changes, files, checks |
 | `planner` | no edits | the approach, and steps written so that each can be delegated as it is |
-| `reviewer` | read-only, with the conversation digest off by default | findings with file and line, then `VERDICT: approve` or `VERDICT: changes needed` |
+| `reviewer` | read-only, with the conversation digest off by default | what breaks, with file and line, then `VERDICT: approve` or `VERDICT: changes needed` |
 
 Jobs are chained with `after`: each gets the final reports of the ones before it. Choose who plays what
 in the [configuration](#configuration), and add roles of your own the same way:
@@ -157,7 +163,7 @@ laptop:   agy / Claude Code / Codex ─▶ orchmcp ─▶ panes on the laptop
 3. Check them: `orchmcp machines`
 
    ```
-   workbox: ready; orchmcp 0.7.7; agents: claude, codex, opencode
+   workbox: ready; orchmcp 0.7.8; agents: claude, codex, opencode
    ```
 
 Then ask for it (*"on workbox"*), or give a role a home of its own: `[roles.reviewer]` `machine = "workbox"`.
@@ -271,7 +277,7 @@ The design, and the facts about each agent it rests on, are in [docs/SPEC.md](do
 ```sh
 git clone https://github.com/junhewk/herdr-orchmcp && cd herdr-orchmcp
 bin/orchmcp setup && herdr plugin link .
-python3 -m unittest tests.test_jobs tests.test_workers tests.test_machines
+python3 -m unittest tests.test_jobs tests.test_workers tests.test_machines tests.test_herdr
 ```
 
 To release, set the same version in `herdr-plugin.toml` and `orchmcp/__init__.py` (a test compares them) and push to

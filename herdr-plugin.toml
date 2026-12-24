@@ -1,8 +1,8 @@
 id = "orchmcp"
 name = "orchmcp"
-version = "0.7.7"
+version = "0.7.8"
 min_herdr_version = "0.9.5"
-description = "agy, Claude Code and Codex delegate to other coding agents (agy, Claude Code, Codex, pi, OpenCode, Hermes, dsh-tui, ...) in visible herdr panes, over MCP."
+description = "agy, Claude Code and Codex call other coding agents for a review or a small job (agy, Claude Code, Codex, pi, OpenCode, Hermes, dsh-tui, ...) in visible herdr panes, over MCP."
 platforms = ["linux", "macos"]
 
 # The MCP server (`orchmcp mcp`, started by the requesting agent) does all the work.
